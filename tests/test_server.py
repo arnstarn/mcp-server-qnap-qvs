@@ -34,11 +34,7 @@ def test_tools_registered():
         "mount_iso",
         "unmount_iso",
         "check_iso",
-        "download_iso",
         "import_vm_file",
-        # Guest agent install
-        "install_guest_agent_ssh",
-        "install_guest_agent_virsh",
         # Lifecycle
         "start_vm",
         "shutdown_vm",
@@ -53,6 +49,26 @@ def test_tools_registered():
         "delete_snapshot",
     }
     assert expected.issubset(tools), f"Missing tools: {expected - tools}"
+
+
+def test_removed_tools_absent():
+    """Tools that ran wget or SSH on the server's host are gone."""
+    tools = {t.name for t in mcp._tool_manager.list_tools()}
+    removed = {"download_iso", "install_guest_agent_ssh", "install_guest_agent_virsh"}
+    assert not (removed & tools), f"Removed tools still registered: {removed & tools}"
+    assert len(tools) == 34
+
+
+def test_no_subprocess_in_server():
+    """The server never starts processes (no shell, SSH or downloads on its host)."""
+    import inspect
+
+    from mcp_server_qnap_qvs import qvs_client, server
+
+    for module in (server, qvs_client):
+        source = inspect.getsource(module)
+        for needle in ("subprocess", "sshpass", "wget", "os.system"):
+            assert needle not in source, f"{needle} found in {module.__name__}"
 
 
 def test_destructive_tools_have_confirm():
