@@ -1377,6 +1377,10 @@ def main() -> None:
     import os
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    # httpx logs every request URL at INFO. The QTS login is a GET with the password in the
+    # query string, so keep the HTTP client libraries at WARNING.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     transport = os.environ.get("MCP_TRANSPORT", "stdio").lower()
     if transport == "sse":
