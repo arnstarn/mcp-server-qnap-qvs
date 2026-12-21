@@ -12,9 +12,11 @@ API reference: https://github.com/tmeckel/qnap-qvs-sdk-for-go (auto-generated fr
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -32,10 +34,22 @@ class QVSError(Exception):
         self.status_code = status_code
 
 
+# QVS answers HTTP 200 with {"status": 5, "detail": "Authentication credentials were not
+# provided."} once its session has expired (issue #1).
+QVS_STATUS_NOT_AUTHENTICATED = 5
+
+# After a failed login, don't try again for this long. QNAP blocks a source IP after a few
+# failed logins, so a wrong password must not turn every tool call into another attempt.
+LOGIN_RETRY_COOLDOWN_SECONDS = 900.0
+
+_AUTH_PATHS = ("/qvs/auth/login", "/qvs/auth/logout")
+
+
 class QVSClient:
     """Async client for QNAP Virtualization Station REST API.
 
-    Uses two-step auth: QTS session → QVS session with CSRF token.
+    Uses two-step auth: QTS session → QVS session with CSRF token. When the QVS session
+    expires, the next request logs in again once and is retried.
     """
 
     def __init__(self, config: QVSConfig) -> None:
@@ -43,6 +57,10 @@ class QVSClient:
         self._client: httpx.AsyncClient | None = None
         self._csrf_token: str | None = None
         self._cookies: dict[str, str] = {}
+        self._login_lock = asyncio.Lock()
+        self._session_generation = 0
+        self._login_blocked_until = 0.0
+        self._last_login_error: str | None = None
 
     async def __aenter__(self) -> QVSClient:
         self._client = httpx.AsyncClient(
@@ -63,6 +81,34 @@ class QVSClient:
             self._client = None
 
     async def _login(self) -> None:
+        """Log in, unless a recent login failed (then raise without contacting the NAS)."""
+        remaining = self._login_blocked_until - time.monotonic()
+        if remaining > 0:
+            raise QVSError(
+                f"Not logging in again for {int(remaining)}s after a failed login "
+                f"({self._last_login_error}); fix the credentials or wait, to avoid a QNAP IP block"
+            )
+        try:
+            await self._do_login()
+        except QVSError as e:
+            self._login_blocked_until = time.monotonic() + LOGIN_RETRY_COOLDOWN_SECONDS
+            self._last_login_error = str(e)
+            raise
+        self._login_blocked_until = 0.0
+        self._last_login_error = None
+        self._session_generation += 1
+
+    async def _relogin(self, seen_generation: int) -> None:
+        """Replace an expired session. Concurrent callers share one new login."""
+        async with self._login_lock:
+            if self._session_generation != seen_generation:
+                return  # another request already logged in again
+            logger.info("QVS session expired; logging in again")
+            self._cookies = {}
+            self._csrf_token = None
+            await self._login()
+
+    async def _do_login(self) -> None:
         """Two-step authentication: QTS login then QVS login."""
         assert self._client is not None
 
@@ -120,31 +166,67 @@ class QVSClient:
         await self._request("POST", "/qvs/auth/logout")
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        """Make an authenticated request to the QVS API."""
+        """Make an authenticated request to the QVS API.
+
+        If QVS says the session is gone (status 5 in the body, or HTTP 401/403), log in
+        again once and repeat the request; if that fails too, raise QVSError.
+        """
+        generation = self._session_generation
+        response, data = await self._send(method, path, kwargs)
+        if not self._is_auth_failure(response, data) or path in _AUTH_PATHS:
+            return self._result(method, path, response, data)
+
+        await self._relogin(generation)
+        response, data = await self._send(method, path, kwargs)
+        if self._is_auth_failure(response, data):
+            raise QVSError(
+                f"QVS authentication failed on {method} {path} after logging in again",
+                response.status_code,
+            )
+        return self._result(method, path, response, data)
+
+    async def _send(self, method: str, path: str, kwargs: dict[str, Any]) -> tuple[httpx.Response, Any]:
         assert self._client is not None
 
-        headers = kwargs.pop("headers", {})
+        call_kwargs = dict(kwargs)
+        headers = dict(call_kwargs.pop("headers", None) or {})
         if self._csrf_token:
             headers["X-CSRFToken"] = self._csrf_token
             headers["Referer"] = f"{self._config.base_url}/qvs/"
 
         try:
             response = await self._client.request(
-                method, path, headers=headers, cookies=self._cookies, **kwargs
+                method, path, headers=headers, cookies=self._cookies, **call_kwargs
             )
         except httpx.RequestError as e:
             raise QVSError(f"Request to {path} failed: {e}") from e
 
+        data: Any = None
+        if response.status_code < 400 and response.content:
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+        return response, data
+
+    @staticmethod
+    def _is_auth_failure(response: httpx.Response, data: Any) -> bool:
+        if response.status_code in (401, 403):
+            return True
+        return isinstance(data, dict) and data.get("status") == QVS_STATUS_NOT_AUTHENTICATED
+
+    @staticmethod
+    def _result(method: str, path: str, response: httpx.Response, data: Any) -> Any:
         if response.status_code >= 400:
             raise QVSError(
                 f"QVS API error {response.status_code} on {method} {path}: {response.text}",
                 response.status_code,
             )
-
         if not response.content:
             return {"status": 0}
-
-        return response.json()
+        if data is None:
+            return response.json()  # raises on a non-JSON body, as before
+        return data
 
     # ── Host Info (QTS API) ─────────────────────────────────────────
 

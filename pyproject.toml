@@ -19,7 +19,8 @@ classifiers = [
     "Topic :: System :: Systems Administration",
 ]
 dependencies = [
-    "mcp[cli]>=1.0.0",
+    # mcp 2.x renamed FastMCP to MCPServer; this code needs the 1.x API (1.27.2+ has security fixes).
+    "mcp[cli]>=1.27.2,<2",
     "httpx>=0.27.0",
 ]
 
