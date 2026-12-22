@@ -83,11 +83,31 @@ async def main() -> None:
     async with httpx.AsyncClient(base_url=client._config.base_url, verify=verify, timeout=30.0) as probe:
         probe.cookies.set("NAS_SID", old_sid or "")
         check = await probe.get("/qvs/auth/check")
-    try:
-        status = check.json().get("status")
-    except ValueError:
-        status = None
-    report("old QTS session refused after logout", status not in (0, 8), f"HTTP {check.status_code}, status {status}")
+        try:
+            body = check.json()
+            status = body.get("status") if isinstance(body, dict) else None
+        except ValueError:
+            status = None
+        refused = check.status_code in (401, 403) or (check.status_code == 200 and status == 5)
+        accepted = check.status_code == 200 and status in (0, 8)
+        if accepted:
+            # The old session still works: end it before failing, so the check leaves nothing open.
+            csrf = probe.cookies.get("csrftoken")
+            headers = {"Referer": f"{client._config.base_url}/qvs/"}
+            if csrf:
+                headers["X-CSRFToken"] = csrf
+            try:
+                await probe.post("/qvs/auth/logout", headers=headers)
+            except httpx.HTTPError:
+                pass
+    step = "old QTS session refused after logout"
+    detail = f"HTTP {check.status_code}, status {status}"
+    if refused:
+        report(step, True, detail)
+    elif accepted:
+        report(step, False, f"{detail} (still accepted; probe session logged out)")
+    else:
+        report(step, False, f"{detail} (inconclusive: expected HTTP 401/403 or status 5)")
     print("DONE  all checks passed", flush=True)
 
 
