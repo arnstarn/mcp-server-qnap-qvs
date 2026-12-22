@@ -34,4 +34,4 @@ Most write operations (shutdown, delete, reset, etc.) return a preview unless ca
 `confirm=true`. The model sets `confirm=true` itself, so this is not a human approval: only the
 MCP client's own permission prompt is. Tools are annotated (`readOnlyHint`, `destructiveHint`);
 keep the client's approval on for every tool with `destructiveHint`. `QNAP_ALLOWED_SHARES` can
-limit path arguments to chosen shares. See "Safety" in the README.
+limit path arguments to chosen shares. It checks the path strings only: a symlink inside an allowed share is resolved by the NAS, beyond the client's reach. See "Safety" in the README.

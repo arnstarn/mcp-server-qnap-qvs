@@ -468,7 +468,7 @@ async def get_qvs_logs(limit: StrictInt = 50, page: StrictInt = 1) -> str:
 
 @_tool("Clone VM", destructive=False)
 async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
-    """DESTRUCTIVE: Clone a virtual machine.
+    """CHANGES THE NAS (confirm=true): Clone a virtual machine.
 
     Creates a full copy of the VM with a new name. The source VM should
     ideally be stopped for a consistent clone.
@@ -539,7 +539,7 @@ async def create_vm(
     auto_start: str = "off",
     confirm: bool = False,
 ) -> str:
-    """DESTRUCTIVE: Create a new virtual machine.
+    """CHANGES THE NAS (confirm=true): Create a new virtual machine.
 
     Creates a VM with the specified resources. os_type is one of:
     ubuntujammy, ubuntunoble, debian12, centos9, win11, win2022, generic.
@@ -781,7 +781,7 @@ async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
 
 @_tool("Mount ISO on VM", destructive=False)
 async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = False) -> str:
-    """DESTRUCTIVE: Mount an ISO image to a VM's CD-ROM drive.
+    """CHANGES THE NAS (confirm=true): Mount an ISO image to a VM's CD-ROM drive.
 
     Args:
         vm_id: The VM identifier
@@ -1145,7 +1145,7 @@ async def list_snapshots(vm_id: str) -> str:
 
 @_tool("Create VM snapshot", destructive=False)
 async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> str:
-    """DESTRUCTIVE: Create a snapshot of a virtual machine.
+    """CHANGES THE NAS (confirm=true): Create a snapshot of a virtual machine.
 
     Captures the current state of the VM including memory (if running) and disks.
 

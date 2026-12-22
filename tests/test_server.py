@@ -86,7 +86,7 @@ def test_destructive_tools_have_confirm():
     """All tools marked DESTRUCTIVE must accept a confirm parameter."""
     for tool in mcp._tool_manager.list_tools():
         desc = tool.description or ""
-        if "DESTRUCTIVE" in desc:
+        if "DESTRUCTIVE" in desc or "CHANGES THE NAS" in desc:
             param_names = [p.get("name", k) for k, p in (tool.parameters or {}).get("properties", {}).items()]
             assert "confirm" in param_names, f"Tool {tool.name} is DESTRUCTIVE but has no confirm param"
 
