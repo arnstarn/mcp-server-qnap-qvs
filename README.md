@@ -49,7 +49,7 @@ Without the guest agent, IP-related tools will return a helpful message explaini
 - **Disk & ISO** — list disks, resize, delete, mount/unmount ISOs, scan for ISOs
 - **Snapshots** — list, create, revert, delete
 - **Analysis** — resource overview dashboard (host CPU/RAM utilization, per-VM summary with networking), QVS audit logs, shutdown progress
-- **Safety** — all destructive operations require explicit `confirm=true`, and every argument is checked before anything reaches the NAS (see [Input rules](#input-rules))
+- **Safety** — MCP tool annotations mark read-only and destructive tools, write tools return a preview unless `confirm=true`, every argument is checked before anything reaches the NAS (see [Input rules](#input-rules)), and path arguments can be limited to chosen shares (see [Safety](#safety))
 
 ## Install
 
@@ -80,14 +80,16 @@ The server logs in to your NAS with a QTS account that you provide through envir
 | `QNAP_PASSWORD` | That user's QTS password | Yes |
 | `QNAP_CA_FILE` | PEM file with the NAS certificate or its CA (see [TLS](#tls)) | No |
 | `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate (see [TLS](#tls)) | No |
-| `QNAP_STATE_DIR` | Directory for the login pause files (see [Login pause](#login-pause)) | No |
+| `QNAP_STATE_DIR` | Directory for the login pause and lock files (see [Login pause](#login-pause)) | No |
+| `QNAP_ALLOWED_SHARES` | Shares that path arguments may use, e.g. `ISO,VM-Exports` (see [Safety](#safety)) | No |
 
 The NAS certificate is always verified. Most QNAP devices use self-signed certificates: set `QNAP_CA_FILE` or `QNAP_TLS_FINGERPRINT` for those, as described in [TLS](#tls).
 
 How the login works:
 
-1. **QTS login**: `POST /cgi-bin/authLogin.cgi` with the user name and the base64-encoded password in the form body. The password is never put in a URL. QTS answers with a session id, which the server keeps as the `NAS_SID` cookie.
+1. **QTS login**: `POST /cgi-bin/authLogin.cgi` with the user name and the base64-encoded password in the form body. The password is never put in a URL. QTS answers with a session id, which the server keeps as the `NAS_SID` cookie. The server does not ask QTS to remember the login (no `remme`), and if QTS returns a `qtoken` anyway, it is never kept or logged.
 2. **QVS session**: Virtualization Station signs QTS administrators in from that cookie on its own. The server calls `GET /qvs/auth/check` to confirm it, and keeps the session cookies QVS sets (`sessionid`, `csrftoken`). Write calls send the `csrftoken` value as `X-CSRFToken`.
+3. **Logout**: when the server closes its connection to the NAS, and before it logs in again after a session expired, it calls `POST /qvs/auth/logout` (best-effort). In Virtualization Station 4.2 this also ends the QTS session behind it, so old sessions are not left open on the NAS. The session ids go only in cookies, never in the URL.
 
 The server never calls QVS's own `/qvs/auth/login`: it accepts only the account literally named `admin`, and every other attempt is logged on the NAS as a failed login.
 
@@ -102,8 +104,9 @@ Each MCP client session starts its own server process, so the pause is kept in a
 - **Where**: `$QNAP_STATE_DIR` if set, else `$XDG_STATE_HOME/mcp-server-qnap-qvs`, else `~/.local/state/mcp-server-qnap-qvs`.
 - **What**: one file per NAS account, named by a SHA-256 hash of `host:port:username`. It holds only the time the pause ends and a short reason code, never the password or a session id. A successful login removes it.
 - **Permissions**: the directory is created with mode `0700` and the file with `0600`. If the directory or the file belongs to another user, or group or others can write to it, the server does not log in at all and says so. Fix the owner or the mode to continue.
+- **One login at a time**: a client that restores many sessions starts many server processes at the same moment. So that they don't each make a failed login before any of them has recorded the pause, a login holds an exclusive lock on a second file in the same directory (same hash, ending in `.lock`, mode `0600`, always empty and left in place) from reading the pause file until it has written or removed it. A process waits up to 30 seconds for that lock, then fails with `another process is logging in to this NAS; try again shortly` without logging in. After the wait it reads the pause file again, so a refusal the other process just got stops it too. On Windows (no `fcntl`), or if the state directory can't be created, logins go ahead without the lock.
 
-To end a pause early after fixing the account, delete the file (or the whole directory) and start a new session.
+To end a pause early after fixing the account, delete the pause file (the one ending in `.json`) and start a new session.
 
 ### 2. MCP Client ↔ Server (SSE mode only)
 
@@ -234,13 +237,16 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 | `QNAP_PASSWORD` | That user's QTS password | — | Both modes |
 | `QNAP_CA_FILE` | PEM file to trust for the NAS certificate ([TLS](#tls)) | — | Both modes |
 | `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate ([TLS](#tls)) | — | Both modes |
-| `QNAP_STATE_DIR` | Directory for the login pause files ([Login pause](#login-pause)) | `~/.local/state/mcp-server-qnap-qvs` | Both modes |
+| `QNAP_STATE_DIR` | Directory for the login pause and lock files ([Login pause](#login-pause)) | `~/.local/state/mcp-server-qnap-qvs` | Both modes |
+| `QNAP_ALLOWED_SHARES` | Comma-separated shares that path arguments may use; `app_volume` stands for `app_volume://` paths ([Safety](#safety)) | (no limit) | Both modes |
 | `MCP_TRANSPORT` | Transport mode: `stdio` or `sse` | `stdio` | — |
 | `MCP_HOST` | SSE listen address | `0.0.0.0` | SSE only |
 | `MCP_PORT` | SSE listen port | `8445` | SSE only |
 | `MCP_AUTH_TOKEN` | Bearer token for SSE auth | (auto-generated) | SSE only |
 
 ## Available Tools
+
+**How the tools are tested.** The maintainers run no VMs on their own NAS. So the write tools (every tool that is not read-only) are tested against a mocked NAS only, never against a real one. Only the read-only tools (the 13 in the first table, plus `check_iso` and `list_snapshots`; all carry `readOnlyHint`) are checked against a real NAS before a release. Try write tools on a VM you can afford to lose first.
 
 ### Read-Only (13 tools)
 
@@ -303,7 +309,11 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 
 ## Safety
 
-All destructive operations require `confirm=true`. Without it, the tool returns a preview of what it would do — no changes are made. This prevents accidental VM deletions, shutdowns, or snapshot reverts.
+**Keep approval on in your MCP client.** Every tool carries MCP tool annotations: `openWorldHint=false` (it talks only to your NAS), `readOnlyHint` and `idempotentHint` on the 15 read-only tools, and `destructiveHint=true` on the 13 tools that can lose data, overwrite something or interrupt a running VM (`delete_vm`, `delete_disk`, `delete_snapshot`, `revert_snapshot`, `force_shutdown_vm`, `reset_vm`, `shutdown_vm`, `suspend_vm`, `update_vm`, `resize_disk`, `import_vm_file`, `export_vm`, `unmount_iso`). `start_vm`, `resume_vm`, `create_vm`, `clone_vm`, `create_snapshot` and `mount_iso` change things but destroy nothing (`destructiveHint=false`).
+
+Most write tools return a preview unless they are called with `confirm=true`. That preview is not a human approval: the model sets `confirm=true` itself, so it guards against a careless call, not against a model that has been steered (for example by text in a VM name, a log entry or a web page). Only your MCP client's own permission prompt puts a person between the model and a destructive call. Keep that prompt on for every tool with `destructiveHint`, and don't add these tools to an always-allow list.
+
+**Limit the shares (optional).** Set `QNAP_ALLOWED_SHARES` to a comma-separated list of share names, for example `ISO,VM-Exports`, to limit every path argument (`path` of `check_iso`, `import_vm_file` and `export_vm`, `image_path` of `mount_iso`) to those shares. The share is the first folder after `shared://`, compared case-sensitively after the [input rules](#input-rules); list `app_volume` to allow `app_volume://` paths. A path outside the list is refused with a fixed message that does not repeat it. Blank entries are ignored; unset or empty means no limit. The list is read from the environment or `ENV_FILE` only, never from a tool argument.
 
 ## Input rules
 
@@ -311,8 +321,8 @@ Every tool checks all its arguments first, before it builds a preview or sends a
 
 | Arguments | Rule |
 |-----------|------|
-| `vm_id`, `disk_id`, `cdrom_id`, `snapshot_id` | A number: 1 to 12 digits `0-9` and nothing else (no spaces, signs, `/`, `?`, `#`). Get them from `list_vms`, `list_vm_disks`, `get_vm_cdroms` and `list_snapshots`. |
-| `path`, `image_path` | Starts with `shared://` (e.g. `shared://ISO/ubuntu-24.04.iso`) or `app_volume://`, at most 1024 characters. No `.` or `..` folders, no `//` after the scheme, no backslash, `?`, `#`, control characters or stray `%`, also after URL-decoding. Plain paths such as `/share/ISO/x.iso` are refused. |
+| `vm_id`, `disk_id`, `cdrom_id`, `snapshot_id` | A whole number from 1: 1 to 12 digits `0-9`, no leading zero, nothing else (no spaces, signs, `/`, `?`, `#`). QVS ids count up from 1; snapshot ids are Unix times in seconds. Get them from `list_vms`, `list_vm_disks`, `get_vm_cdroms` and `list_snapshots`. |
+| `path`, `image_path` | Starts with `shared://` (e.g. `shared://ISO/ubuntu-24.04.iso`) or `app_volume://`, at most 1024 characters. No `.` or `..` folders, no `//` after the scheme, no backslash, `?`, `#`, control characters or stray `%`, also after URL-decoding. Plain paths such as `/share/ISO/x.iso` are refused. With `QNAP_ALLOWED_SHARES` set, also in a listed share (see [Safety](#safety)). |
 | `name` (VM, clone, snapshot, import) | 1 to 32 characters from `A-Z a-z 0-9`, space, `_ . -`; starts with a letter, digit or `_` and does not end with a space. Optional names may be left empty. |
 | `description` | Up to 512 characters from `A-Z a-z 0-9`, space, `_ . - , : ( )`. |
 | `cores`, `memory_mb`, `disk_size_gb` / `size_gb`, `limit`, `page`, `auto_start_delay` | JSON integers: 1–64, 128–1048576, 1–65536, 1–500, 1–100000, 0–3600 seconds. In `update_vm`, 0 (or -1 for the delay) still means "keep the current value". |
@@ -350,7 +360,8 @@ IP addresses can only be retrieved from running VMs. Start the VM first with `st
 - `... needs 2-step verification`: turn 2-step verification off for this account, or use another administrator account without it.
 - `QVS did not accept the QTS session`: add the account to the QTS **administrators** group.
 - `Not logging in again for <N>s after a refused login`: the NAS refused a login a short while ago (see [Login pause](#login-pause)). Fix the cause, then wait, or delete the pause file and start a new session.
-- `Not logging in: the login pause directory or file ...`: the pause directory or file belongs to another user or can be written by others. Make it yours with mode `0700` (directory) and `0600` (file).
+- `Not logging in: the login pause directory or file ...`: the pause directory, the pause file or the lock file belongs to another user or can be written by others. Make it yours with mode `0700` (directory) and `0600` (files).
+- `another process is logging in to this NAS; try again shortly`: another server process of the same user was logging in to the same NAS account for more than 30 seconds (see [Login pause](#login-pause)). Try again; if it keeps happening, check that the NAS answers.
 
 ## Development
 

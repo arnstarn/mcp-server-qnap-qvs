@@ -7,12 +7,19 @@ The QVS API lives at /qvs on the QNAP NAS. Logging in takes two requests:
 2. QVS session check: GET /qvs/auth/check. QVS signs QTS administrators in from NAS_SID on its
    own and sets its sessionid and csrftoken cookies; status 0 means the session is valid.
 
-The cookies live in the HTTP client's cookie jar. Write calls also send the csrftoken cookie as
-X-CSRFToken, with a Referer on the QVS app. QVS's own /qvs/auth/login is never used: it accepts
-only the literal "admin" account, and every other attempt counts as a failed login on the NAS.
+The login does not ask QTS to remember it (no ``remme``), and a ``qtoken`` in the reply is never
+read, kept or logged. The cookies live in the HTTP client's cookie jar. Write calls also send the
+csrftoken cookie as X-CSRFToken, with a Referer on the QVS app. QVS's own /qvs/auth/login is never
+used: it accepts only the literal "admin" account, and every other attempt counts as a failed login
+on the NAS.
+
+POST /qvs/auth/logout ends the QVS session and, on QVS 4.2, the QTS session it came from. It is
+sent, best-effort, when the client closes and before it logs in again, so no old session is left
+behind on the NAS. The session ids go only in cookies, never in its URL.
 
 A refused login starts a pause (LOGIN_RETRY_COOLDOWN_SECONDS) that every server process of this
-user on this machine honours, through a file kept by ``login_pause``.
+user on this machine honours, through a file kept by ``login_pause``. A cross-process lock beside
+that file makes processes that start together log in one at a time.
 
 Tested on: QuTS hero h5.x with Virtualization Station 4.1.x
 API reference: https://github.com/tmeckel/qnap-qvs-sdk-for-go (auto-generated from QNAP OpenAPI specs)
@@ -99,11 +106,15 @@ QVS_STATUS_NOT_AUTHENTICATED = 5
 # turn every tool call, or every new MCP session, into another attempt.
 LOGIN_RETRY_COOLDOWN_SECONDS = 900.0
 
-_AUTH_PATHS = ("/qvs/auth/check", "/qvs/auth/logout")
+_LOGOUT_PATH = "/qvs/auth/logout"
+_AUTH_PATHS = ("/qvs/auth/check", _LOGOUT_PATH)  # never answered with a new login and a retry
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # QNAP_TLS_FINGERPRINT: how long the certificate check may take before the first connection.
 TLS_PROBE_TIMEOUT_SECONDS = 30.0
+
+# How long a login waits for another process of this user that is logging in to the same NAS account.
+LOGIN_LOCK_TIMEOUT_SECONDS = 30.0
 
 # Fixed error texts: no URL, no query string, no body, no cookie, no secret.
 TLS_PROBE_FAILED = "Could not read the NAS TLS certificate to check it against QNAP_TLS_FINGERPRINT"
@@ -125,6 +136,7 @@ LOGIN_STATE_UNSAFE = (
     "by another user, writable by group or others, or unreadable; make it this user's own, with "
     "mode 0700 for the directory and 0600 for the file"
 )
+LOGIN_LOCK_BUSY = "another process is logging in to this NAS; try again shortly"
 
 # What the pause message says about the refusal that started it, by the reason code in the file.
 _PAUSE_REASONS = {
@@ -179,8 +191,8 @@ def _api_path(template: str, **ids: str | int) -> str:
 
     Every ``{name}`` in the template is filled from the keyword argument of that name. Each
     one is checked here again, whatever the caller checked before: it must be a numeric id
-    (1 to 12 ASCII digits, or an int >= 0), and it is percent-encoded with nothing kept
-    safe, so a segment can never add a path part, a query or a fragment. A bad id raises
+    (1 to 12 ASCII digits with no leading zero, or an int >= 1), and it is percent-encoded
+    with nothing kept safe, so a segment can never add a path part, a query or a fragment. A bad id raises
     QVSError with a fixed message before any request. Query parameters go through httpx
     ``params=``, never into this path.
     """
@@ -221,13 +233,19 @@ class QVSClient:
         return self
 
     async def __aexit__(self, exc_type: type | None, exc_val: Exception | None, exc_tb: Any) -> None:
-        if self._client:
-            try:
+        await self.close()
+
+    async def close(self) -> None:
+        """End the session on the NAS (best-effort), then close the HTTP client, whatever happens."""
+        client = self._client
+        if client is None:
+            return
+        try:
+            if self._has_session():
                 await self._logout()
-            except Exception:
-                logger.debug("Logout failed during cleanup", exc_info=True)
-            await self._client.aclose()
+        finally:
             self._client = None
+            await client.aclose()
 
     async def _http(self) -> httpx.AsyncClient:
         """Return the HTTP client, creating it first if needed (at start, or after it was closed).
@@ -273,11 +291,44 @@ class QVSClient:
                     value = cookie.value
         return value
 
+    def _has_session(self) -> bool:
+        """True if the cookie jar holds a QTS or QVS session that a logout should end."""
+        return bool(self._cookie("NAS_SID") or self._cookie("sessionid"))
+
     async def _login(self) -> None:
-        """Log in, unless a login pause is in force (then raise without contacting the NAS)."""
+        """Log in, unless a login pause is in force (then raise without contacting the NAS).
+
+        From reading the pause file to writing or clearing it, this holds the cross-process login
+        lock, so processes that start together don't each make a failed login before any of them
+        has recorded the pause.
+        """
         remaining = self._login_blocked_until - time.monotonic()
         if remaining > 0:
             raise QVSError(_paused_message(remaining, self._pause_reason))
+        self._raise_if_paused()  # a pause on record: fail now, without waiting for the lock
+
+        lock = await self._take_login_lock()
+        try:
+            self._raise_if_paused()  # again: the process that held the lock may just have been refused
+            try:
+                await self._do_login()
+            except _LoginRefused as e:
+                self._start_pause(e.reason)
+                raise
+            except httpx.RequestError as e:
+                # No answer from the NAS (network or TLS): no pause, and none of the httpx text.
+                logger.debug("QVS login request failed: %s", type(e).__name__)
+                raise _network_error(e) from None
+            self._login_blocked_until = 0.0
+            self._pause_reason = None
+            self._pause_file.clear()
+            self._session_generation += 1
+        finally:
+            if lock is not None:
+                lock.close()
+
+    def _raise_if_paused(self) -> None:
+        """Raise QVSError if the pause file holds a pause (adopting it here), or can't be trusted."""
         try:
             pause = self._pause_file.read(time.time(), LOGIN_RETRY_COOLDOWN_SECONDS)
         except login_pause.UnsafeStateError as e:
@@ -292,19 +343,43 @@ class QVSClient:
             self._pause_reason = pause.reason
             raise QVSError(_paused_message(remaining, pause.reason))
 
+    async def _take_login_lock(self) -> login_pause.LoginLock | None:
+        """Take the cross-process login lock for this NAS account, waiting up to LOGIN_LOCK_TIMEOUT_SECONDS.
+
+        Returns the held lock, or None where logins go ahead without one (no fcntl, a state
+        directory that can't be created, a file system that can't lock). The wait polls in a worker
+        thread, so the event loop never blocks.
+        """
         try:
-            await self._do_login()
-        except _LoginRefused as e:
-            self._start_pause(e.reason)
+            lock = self._pause_file.open_lock()
+        except login_pause.UnsafeStateError as e:
+            logger.warning(
+                "Login lock in %s is not safe to use (%s); not logging in", self._pause_file.directory, e
+            )
+            raise QVSError(LOGIN_STATE_UNSAFE) from None
+        if lock is None:
+            return None
+
+        waiting = asyncio.ensure_future(asyncio.to_thread(lock.wait, LOGIN_LOCK_TIMEOUT_SECONDS))
+        try:
+            acquired = await asyncio.shield(waiting)
+        except OSError as e:  # raised by the worker thread, which has finished
+            lock.close()
+            logger.warning(
+                "Could not lock the login lock file in %s (%s); logging in without it",
+                self._pause_file.directory, type(e).__name__,
+            )
+            return None
+        except BaseException:
+            # Cancelled (or worse) while the worker thread may still be polling with the file: stop
+            # it, and close the file (releasing the lock if it got it after all) once it has finished.
+            lock.cancel()
+            waiting.add_done_callback(lambda _: lock.close())
             raise
-        except httpx.RequestError as e:
-            # No answer from the NAS (network or TLS): no pause, and none of the httpx text.
-            logger.debug("QVS login request failed: %s", type(e).__name__)
-            raise _network_error(e) from None
-        self._login_blocked_until = 0.0
-        self._pause_reason = None
-        self._pause_file.clear()
-        self._session_generation += 1
+        if not acquired:
+            lock.close()
+            raise QVSError(LOGIN_LOCK_BUSY)
+        return lock
 
     def _start_pause(self, reason: str) -> None:
         """Pause logins here and, through the pause file, in every other process of this user."""
@@ -323,11 +398,17 @@ class QVSClient:
             )
 
     async def _relogin(self, seen_generation: int) -> None:
-        """Replace an expired session. Concurrent callers share one new login."""
+        """Replace an expired session. Concurrent callers share one new login.
+
+        A session still in the cookie jar is logged out first (best-effort), so the QTS session
+        behind it isn't left open on the NAS.
+        """
         async with self._login_lock:
             if self._session_generation != seen_generation:
                 return  # another request already logged in again
             logger.info("QVS session expired; logging in again")
+            if self._has_session():
+                await self._logout()
             await self._login()
 
     async def _do_login(self) -> None:
@@ -336,9 +417,11 @@ class QVSClient:
         client.cookies.clear()  # no cookie of an old session goes with the new login
 
         password_b64 = base64.b64encode(self._config.password.encode("utf-8")).decode("ascii")
+        # No "remme": QTS must not hand out a remember-me qtoken. Should it send one anyway, it is
+        # never read from the reply below and a qtoken cookie is dropped, so it is neither kept nor logged.
         qts_response = await client.post(
             "/cgi-bin/authLogin.cgi",
-            data={"user": self._config.username, "pwd": password_b64, "serviceKey": "1", "remme": "1"},
+            data={"user": self._config.username, "pwd": password_b64, "serviceKey": "1"},
         )
         code = qts_response.status_code
         if 400 <= code < 500:
@@ -356,6 +439,7 @@ class QVSClient:
         if not sid or not _SID_CHARS.fullmatch(sid):
             raise QVSError(LOGIN_NO_SID)
         client.cookies.delete("NAS_SID")  # in case QTS set one itself: exactly one NAS_SID is sent
+        client.cookies.delete("qtoken")  # a remember-me token is never kept, even one QTS sets as a cookie
         client.cookies.set("NAS_SID", sid)
         logger.debug("QTS login accepted")
 
@@ -378,8 +462,24 @@ class QVSClient:
         logger.info("QVS session ready for user %s", self._config.username)
 
     async def _logout(self) -> None:
-        """End the QVS session."""
-        await self._request("POST", "/qvs/auth/logout")
+        """End the QVS session and, on QVS 4.2, the QTS session it came from. Best-effort: never raises.
+
+        Sent through _send, not _request, so no answer to it (status 5, HTTP 401/403) can start a
+        new login and a retry. The session ids travel only as cookies from the jar, never in the
+        URL. Afterwards the jar is cleared: the session is over, or can't be ended from here.
+        """
+        try:
+            response, data = await self._send("POST", _LOGOUT_PATH, {})
+        except Exception as e:
+            logger.debug("QVS logout failed: %s", type(e).__name__)
+        else:
+            if response.status_code >= 400:
+                logger.debug("QVS logout answered HTTP %d", response.status_code)
+            elif isinstance(data, dict) and data.get("status") not in (None, 0):
+                logger.debug("QVS logout was not confirmed (QVS status not 0)")
+        finally:
+            if self._client is not None:
+                self._client.cookies.clear()
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         """Make an authenticated request to the QVS API.

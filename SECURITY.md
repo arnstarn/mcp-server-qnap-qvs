@@ -30,5 +30,8 @@ self-signed certificate, set `QNAP_CA_FILE` (the NAS certificate or its CA, as P
 
 ### Destructive Operations
 
-All write operations (shutdown, delete, reset, etc.) require `confirm=true` as a safety guard.
-The MCP client (Claude) must explicitly confirm before any destructive action is executed.
+Most write operations (shutdown, delete, reset, etc.) return a preview unless called with
+`confirm=true`. The model sets `confirm=true` itself, so this is not a human approval: only the
+MCP client's own permission prompt is. Tools are annotated (`readOnlyHint`, `destructiveHint`);
+keep the client's approval on for every tool with `destructiveHint`. `QNAP_ALLOWED_SHARES` can
+limit path arguments to chosen shares. See "Safety" in the README.

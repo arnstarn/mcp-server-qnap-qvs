@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs
@@ -25,6 +27,7 @@ from mcp.types import CallToolResult, TextContent
 from mcp_server_qnap_qvs import login_pause, qvs_client, server
 from mcp_server_qnap_qvs.config import QVSConfig
 from mcp_server_qnap_qvs.qvs_client import (
+    LOGIN_LOCK_BUSY,
     LOGIN_NEEDS_2SV,
     LOGIN_REFUSED,
     LOGIN_STATE_UNSAFE,
@@ -112,6 +115,20 @@ def _pause_file(state_dir: Path) -> Path:
     return state_dir / login_pause.file_name("nas.example.test", 443, "user")
 
 
+def _lock_file(state_dir: Path) -> Path:
+    return state_dir / login_pause.lock_name("nas.example.test", 443, "user")
+
+
+def _mock_logout(
+    router: respx.MockRouter, reply: httpx.Response | Exception | None = None
+) -> respx.Route:
+    """POST /qvs/auth/logout: by default answered like QVS does, or with the given failure."""
+    route = router.post(f"{BASE}/qvs/auth/logout")
+    if isinstance(reply, Exception):
+        return route.mock(side_effect=reply)
+    return route.mock(return_value=reply or httpx.Response(200, json={"status": 0}))
+
+
 # ── Login ────────────────────────────────────────────────────────
 
 
@@ -130,7 +147,7 @@ async def test_login_posts_a_form_and_keeps_the_password_out_of_urls_and_logs(
     assert PASSWORD not in str(login.url) and "pwd" not in str(login.url)
     assert login.headers["content-type"] == "application/x-www-form-urlencoded"
     form = parse_qs(login.content.decode())
-    assert form == {"user": ["user"], "pwd": [PASSWORD_B64], "serviceKey": ["1"], "remme": ["1"]}
+    assert form == {"user": ["user"], "pwd": [PASSWORD_B64], "serviceKey": ["1"]}  # no remme: no qtoken asked for
     assert PASSWORD.encode() not in login.content  # only its base64 form is sent
 
     session_check = check.calls.last.request
@@ -187,6 +204,39 @@ async def test_write_calls_send_the_current_csrf_cookie(respx_mock: respx.MockRo
     assert "NAS_SID=sid123" in write.headers["cookie"]
 
 
+QTS_OK_QTOKEN = QTS_OK.replace("</QDocRoot>", "<qtoken><![CDATA[QTOKEN-SECRET]]></qtoken></QDocRoot>")
+
+
+@respx.mock(assert_all_mocked=True)
+async def test_a_qtoken_from_qts_is_never_kept_sent_or_logged(
+    respx_mock: respx.MockRouter, config: QVSConfig, caplog: pytest.LogCaptureFixture, state_dir: Path
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    # QTS should send no qtoken without remme; here it sends one anyway, in the XML and as a cookie.
+    respx_mock.post(f"{BASE}/cgi-bin/authLogin.cgi").mock(
+        return_value=httpx.Response(
+            200, text=QTS_OK_QTOKEN, headers={"set-cookie": "qtoken=QTOKEN-SECRET; Path=/"}
+        )
+    )
+    respx_mock.get(f"{BASE}/qvs/auth/check").mock(return_value=_reply(CHECK_OK, LOGIN_COOKIES))
+    respx_mock.get(f"{BASE}/qvs/vms").mock(return_value=httpx.Response(200, json=VMS))
+    _mock_logout(respx_mock)
+
+    async with QVSClient(config) as client:
+        await client.list_vms()
+        assert client._client is not None
+        assert [c.name for c in client._client.cookies.jar if "QTOKEN-SECRET" in c.value] == []
+
+    for call in respx_mock.calls[1:]:  # every request after the login reply
+        request = call.request
+        assert "QTOKEN-SECRET" not in str(request.url) and b"QTOKEN-SECRET" not in request.content
+        assert all("QTOKEN-SECRET" not in value for value in request.headers.values())
+    for record in caplog.records:
+        assert "QTOKEN-SECRET" not in record.getMessage()
+    for path in state_dir.iterdir():
+        assert b"QTOKEN-SECRET" not in path.read_bytes()
+
+
 # ── Expired session: one new login, one retry ───────────────────
 
 
@@ -209,6 +259,7 @@ async def test_expired_session_logs_in_again_and_retries(respx_mock: respx.MockR
 @respx.mock(assert_all_mocked=True)
 async def test_http_401_also_logs_in_again(respx_mock: respx.MockRouter, config: QVSConfig) -> None:
     qts, check = _mock_logins(respx_mock)
+    _mock_logout(respx_mock)
     respx_mock.get(f"{BASE}/qvs/vms").mock(side_effect=[httpx.Response(401), httpx.Response(200, json=VMS)])
 
     client = QVSClient(config)
@@ -220,6 +271,7 @@ async def test_http_401_also_logs_in_again(respx_mock: respx.MockRouter, config:
 @respx.mock(assert_all_mocked=True)
 async def test_still_expired_after_relogin_raises(respx_mock: respx.MockRouter, config: QVSConfig) -> None:
     qts, check = _mock_logins(respx_mock)
+    logout = _mock_logout(respx_mock)
     vms = respx_mock.get(f"{BASE}/qvs/vms").mock(return_value=httpx.Response(200, json=EXPIRED))
 
     client = QVSClient(config)
@@ -229,6 +281,7 @@ async def test_still_expired_after_relogin_raises(respx_mock: respx.MockRouter, 
     assert str(exc.value) == "QVS authentication failed after logging in again (status 5)"
     assert qts.call_count == 2 and check.call_count == 2  # one login at start, exactly one more: no loop
     assert vms.call_count == 2  # the request and exactly one retry
+    assert logout.call_count == 1  # the old session, before the new login
 
 
 @respx.mock(assert_all_mocked=True)
@@ -244,6 +297,7 @@ async def test_failed_login_is_not_repeated_during_cooldown(
     respx_mock.get(f"{BASE}/qvs/vms").mock(
         side_effect=[httpx.Response(200, json=EXPIRED)] * 3 + [httpx.Response(200, json=VMS)]
     )
+    logout = _mock_logout(respx_mock)
 
     client = QVSClient(config)
     await client.__aenter__()
@@ -261,6 +315,160 @@ async def test_failed_login_is_not_repeated_during_cooldown(
     assert await client.list_vms() == VMS  # after the cooldown it tries once more
     assert qts.call_count == 3
     assert not _pause_file(state_dir).exists()  # a successful login clears the pause
+    assert logout.call_count == 1  # only the first session was left to end
+
+
+# ── Logout: on close, and before a new login ────────────────────
+
+QTS_OK_2 = QTS_OK.replace("sid123", "sid456")  # the session id of the second login
+
+
+def _assert_no_sid_in_urls(router: respx.MockRouter) -> None:
+    for call in router.calls:
+        url = str(call.request.url)
+        assert "sid123" not in url and "sid456" not in url, url
+
+
+@respx.mock(assert_all_mocked=True)
+async def test_close_logs_out_once_and_closes_the_client(respx_mock: respx.MockRouter, config: QVSConfig) -> None:
+    _mock_logins(respx_mock)
+    logout = _mock_logout(respx_mock)
+
+    client = QVSClient(config)
+    await client.__aenter__()
+    http = client._client
+    assert http is not None
+    await client.__aexit__(None, None, None)
+    await client.close()  # closing again does nothing
+
+    assert logout.call_count == 1
+    assert http.is_closed and client._client is None
+    request = logout.calls.last.request
+    assert request.url.query == b"" and request.content == b""  # the session goes only as cookies ...
+    assert "NAS_SID=sid123" in request.headers["cookie"]  # ... from the jar
+    assert "sessionid=SESSION-COOKIE-1" in request.headers["cookie"]
+    assert request.headers["x-csrftoken"] == "CSRF-COOKIE-1"
+    _assert_no_sid_in_urls(respx_mock)
+
+
+@respx.mock(assert_all_mocked=True, assert_all_called=False)
+async def test_close_without_a_session_sends_no_logout(respx_mock: respx.MockRouter, config: QVSConfig) -> None:
+    respx_mock.post(f"{BASE}/cgi-bin/authLogin.cgi").mock(side_effect=httpx.ConnectTimeout("timed out"))
+    logout = _mock_logout(respx_mock)
+
+    client = QVSClient(config)
+    with pytest.raises(QVSError):
+        await client.__aenter__()
+    http = client._client
+    assert http is not None
+    await client.close()
+
+    assert logout.call_count == 0
+    assert http.is_closed and client._client is None
+
+
+@respx.mock(assert_all_mocked=True)
+async def test_relogin_logs_the_old_session_out_before_logging_in(
+    respx_mock: respx.MockRouter, config: QVSConfig
+) -> None:
+    respx_mock.post(f"{BASE}/cgi-bin/authLogin.cgi").mock(
+        side_effect=[httpx.Response(200, text=QTS_OK), httpx.Response(200, text=QTS_OK_2)]
+    )
+    respx_mock.get(f"{BASE}/qvs/auth/check").mock(return_value=_reply(CHECK_OK, LOGIN_COOKIES))
+    respx_mock.get(f"{BASE}/qvs/vms").mock(side_effect=[_reply(EXPIRED), _reply(VMS)])
+    _mock_logout(respx_mock)
+
+    async with QVSClient(config) as client:
+        assert await client.list_vms() == VMS
+
+    calls = [call.request for call in respx_mock.calls]
+    assert [(r.method, r.url.path) for r in calls] == [
+        ("POST", "/cgi-bin/authLogin.cgi"),
+        ("GET", "/qvs/auth/check"),
+        ("GET", "/qvs/vms"),  # the session has expired
+        ("POST", "/qvs/auth/logout"),  # the old session is ended first ...
+        ("POST", "/cgi-bin/authLogin.cgi"),  # ... then the new login
+        ("GET", "/qvs/auth/check"),
+        ("GET", "/qvs/vms"),  # the retry
+        ("POST", "/qvs/auth/logout"),  # close
+    ]
+    assert "NAS_SID=sid123" in calls[3].headers["cookie"]  # the logout ended the old session ...
+    assert "cookie" not in calls[4].headers  # ... and the new login carried none of its cookies
+    assert "NAS_SID=sid456" in calls[7].headers["cookie"]
+    _assert_no_sid_in_urls(respx_mock)
+
+
+LOGOUT_FAILURES = [
+    pytest.param(httpx.ConnectError(f"failed: {BASE}/qvs/auth/logout?sid=sid123"), id="network-error"),
+    pytest.param(httpx.Response(500, text="SECRET-BODY"), id="http-500"),
+    pytest.param(httpx.Response(403, text="SECRET-BODY"), id="http-403"),
+    pytest.param(httpx.Response(200, json=NEED_LOGIN), id="status-5"),
+]
+
+
+@pytest.mark.parametrize("failure", LOGOUT_FAILURES)
+@respx.mock(assert_all_mocked=True)
+async def test_a_failed_logout_still_closes_the_client(
+    respx_mock: respx.MockRouter,
+    config: QVSConfig,
+    caplog: pytest.LogCaptureFixture,
+    failure: httpx.Response | Exception,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    qts, _ = _mock_logins(respx_mock)
+    logout = _mock_logout(respx_mock, failure)
+
+    client = QVSClient(config)
+    async with client:
+        http = client._client
+
+    assert logout.call_count == 1
+    assert http is not None and http.is_closed and client._client is None
+    assert qts.call_count == 1  # no answer to the logout starts a new login
+    _assert_no_sid_in_urls(respx_mock)
+    ours = [r for r in caplog.records if r.name == qvs_client.__name__ and "QVS logout" in r.getMessage()]
+    assert len(ours) == 1, "the failed logout is logged once"
+    assert ours[0].levelno == logging.DEBUG
+    assert ours[0].getMessage() in (
+        "QVS logout failed: QVSError",  # by type name; _send already reduced the network error to fixed text
+        "QVS logout answered HTTP 500",
+        "QVS logout answered HTTP 403",
+        "QVS logout was not confirmed (QVS status not 0)",
+    )
+    for record in caplog.records:
+        if not record.name.startswith(("httpx", "httpcore")):
+            _assert_clean(record.getMessage())
+
+
+@pytest.mark.parametrize("failure", LOGOUT_FAILURES)
+@respx.mock(assert_all_mocked=True)
+async def test_a_failed_logout_does_not_stop_the_new_login(
+    respx_mock: respx.MockRouter, config: QVSConfig, failure: httpx.Response | Exception
+) -> None:
+    qts, check = _mock_logins(respx_mock)
+    logout = _mock_logout(respx_mock, failure)
+    respx_mock.get(f"{BASE}/qvs/vms").mock(side_effect=[_reply(EXPIRED), _reply(VMS)])
+
+    client = QVSClient(config)
+    await client.__aenter__()
+    assert await client.list_vms() == VMS
+
+    assert logout.call_count == 1
+    assert qts.call_count == 2 and check.call_count == 2  # exactly one new login, no loop
+    _assert_no_sid_in_urls(respx_mock)
+
+
+async def test_logout_ignores_anything_else_that_goes_wrong(config: QVSConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken_send(*args: Any, **kwargs: Any) -> Any:
+        raise KeyError("SECRET-KEY")
+
+    client = QVSClient(config)
+    client._client = httpx.AsyncClient(base_url=config.base_url)
+    client._client.cookies.set("NAS_SID", "sid123")
+    monkeypatch.setattr(client, "_send", broken_send)
+    http = client._client
+    await client.close()
+    assert http.is_closed and client._client is None
 
 
 # ── Error text (SEC-41): nothing from URLs, bodies, cookies or credentials ──────
@@ -368,6 +576,7 @@ def _start_unreachable(router: respx.MockRouter) -> None:
 
 def _snapshot_forbidden(router: respx.MockRouter) -> None:
     _mock_logins(router)
+    _mock_logout(router)
     router.delete(f"{BASE}/qvs/vms/7/snapshots/2").mock(return_value=httpx.Response(403, text=SECRET_BODY))
 
 
@@ -540,10 +749,11 @@ async def test_pause_file_is_private_and_holds_no_secret(
         os.umask(old_umask)
 
     assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
-    files = list(state_dir.iterdir())
-    assert files == [_pause_file(state_dir)]  # one file, no temp file left behind
-    path = files[0]
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    path = _pause_file(state_dir)
+    expected = {path} | ({_lock_file(state_dir)} if login_pause._fcntl is not None else set())
+    assert set(state_dir.iterdir()) == expected  # the pause file (and the lock file), no temp file left behind
+    for file in expected:
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600
     assert path.name == hashlib.sha256(b"nas.example.test:443:user").hexdigest() + ".json"
     content = path.read_text()
     for secret in (PASSWORD, PASSWORD_B64, "sid123", "CSRF-COOKIE-1", "SESSION-COOKIE-1", "user"):
@@ -758,12 +968,215 @@ async def test_errors_that_are_not_refusals_start_no_pause(
     with pytest.raises(QVSError) as exc:
         await client._login()
     assert str(exc.value) == message
-    assert not state_dir.exists() or not any(state_dir.iterdir())
+    assert not _pause_file(state_dir).exists()
 
     with pytest.raises(QVSError) as exc:
         await client._login()  # no pause in this process either: the NAS is asked again
     assert str(exc.value) == message
     assert len(logins) == 2
+
+
+# ── Login lock, shared by every server process of this user ─────
+
+
+def _hold_lock(state_dir: Path) -> int:
+    """Take the login lock as another process would: a separate open file with an exclusive flock."""
+    fcntl = pytest.importorskip("fcntl")
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(_lock_file(state_dir), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+async def test_a_login_waits_for_another_process_and_then_sees_its_pause(
+    respx_mock: respx.MockRouter,
+    config: QVSConfig,
+    state_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fcntl")
+    # A real second process logs in first and is refused, slowly. It holds the login lock from
+    # before its login request until it has written the pause.
+    child = textwrap.dedent(
+        """
+        import asyncio, json, sys, time
+        from pathlib import Path
+        import httpx, respx
+        from mcp_server_qnap_qvs.config import QVSConfig
+        from mcp_server_qnap_qvs.qvs_client import QVSClient, QVSError
+
+        in_login = Path(sys.argv[1])
+        REFUSED = "<QDocRoot><authPassed><![CDATA[0]]></authPassed></QDocRoot>"
+
+        def refuse_slowly(request):
+            in_login.write_text("holding the login lock")
+            time.sleep(1.0)  # meanwhile the parent starts its own login
+            return httpx.Response(200, text=REFUSED)
+
+        async def main():
+            with respx.mock(assert_all_mocked=True) as nas:
+                nas.post("https://nas.example.test:443/cgi-bin/authLogin.cgi").mock(side_effect=refuse_slowly)
+                try:
+                    await QVSClient(QVSConfig()).__aenter__()
+                    outcome = "logged in"
+                except QVSError as e:
+                    outcome = str(e)
+                print(json.dumps({"outcome": outcome, "requests": len(nas.calls)}))
+
+        asyncio.run(main())
+        """
+    )
+    in_login = tmp_path / "child-in-login"
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", child, str(in_login)],
+        env=dict(os.environ),  # QNAP_* and QNAP_STATE_DIR from the fixtures
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not in_login.exists():
+            assert proc.poll() is None, proc.communicate()[1]
+            assert time.monotonic() < deadline, "the child never started its login"
+            await asyncio.sleep(0.01)
+
+        reads: list[login_pause.Pause | None] = []
+        real_read = login_pause.PauseFile.read
+
+        def recording_read(self: login_pause.PauseFile, now: float, longest: float) -> login_pause.Pause | None:
+            reads.append(real_read(self, now, longest))
+            return reads[-1]
+
+        monkeypatch.setattr(login_pause.PauseFile, "read", recording_read)
+        with pytest.raises(QVSError, match=PAUSED) as exc:
+            await QVSClient(config).__aenter__()
+    finally:
+        out, err = proc.communicate(timeout=60)
+
+    assert proc.returncode == 0, err
+    report = json.loads(out.strip().splitlines()[-1])
+    assert report == {"outcome": LOGIN_REFUSED, "requests": 1}
+    # No pause yet when it started; after waiting for the lock it read the child's pause and stopped.
+    assert [pause is not None for pause in reads] == [False, True]
+    assert "QTS refused the user name or password" in str(exc.value)
+    assert len(respx_mock.calls) == 0  # not a single request from this process
+
+
+async def test_login_lock_timeout_gives_a_fixed_error(
+    respx_mock: respx.MockRouter, config: QVSConfig, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qvs_client, "LOGIN_LOCK_TIMEOUT_SECONDS", 0.3)
+    holder = _hold_lock(state_dir)
+    try:
+        started = time.monotonic()
+        with pytest.raises(QVSError) as exc:
+            await QVSClient(config).__aenter__()
+        waited = time.monotonic() - started
+    finally:
+        os.close(holder)
+
+    assert str(exc.value) == LOGIN_LOCK_BUSY == "another process is logging in to this NAS; try again shortly"
+    assert 0.3 <= waited < 5
+    assert len(respx_mock.calls) == 0  # no login without the lock
+    assert not _pause_file(state_dir).exists()  # and no pause: nothing was refused
+
+
+@respx.mock(assert_all_mocked=True)
+async def test_a_cancelled_wait_leaves_the_lock_free(
+    respx_mock: respx.MockRouter, config: QVSConfig, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    qts, _ = _mock_logins(respx_mock)
+    holder = _hold_lock(state_dir)
+    waiting = asyncio.create_task(QVSClient(config)._login())
+    await asyncio.sleep(0.2)  # now polling for the lock in a worker thread
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    os.close(holder)
+
+    monkeypatch.setattr(qvs_client, "LOGIN_LOCK_TIMEOUT_SECONDS", 2.0)
+    await QVSClient(config)._login()  # the cancelled login neither kept the lock nor got stuck with it
+    assert qts.call_count == 1
+
+
+@pytest.mark.parametrize("existing_mode", [None, 0o644])
+@respx.mock(assert_all_mocked=True)
+async def test_lock_file_is_private_and_holds_nothing(
+    respx_mock: respx.MockRouter, config: QVSConfig, state_dir: Path, existing_mode: int | None
+) -> None:
+    pytest.importorskip("fcntl")
+    _mock_logins(respx_mock)
+    lock = _lock_file(state_dir)
+    if existing_mode is not None:  # left by an older run with a looser mode: tightened, not refused
+        state_dir.mkdir(mode=0o700)
+        lock.touch()
+        lock.chmod(existing_mode)
+    old_umask = os.umask(0)  # the mode must not depend on the umask
+    try:
+        await QVSClient(config)._login()
+    finally:
+        os.umask(old_umask)
+
+    assert lock.name == hashlib.sha256(b"nas.example.test:443:user").hexdigest() + ".lock"
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    assert lock.stat().st_size == 0
+    assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o666, "symlink"])
+@respx.mock(assert_all_mocked=True)
+async def test_lock_file_not_private_fails_closed(
+    respx_mock: respx.MockRouter, config: QVSConfig, state_dir: Path, tmp_path: Path, mode: int | str
+) -> None:
+    pytest.importorskip("fcntl")
+    state_dir.mkdir(mode=0o700)
+    lock = _lock_file(state_dir)
+    if mode == "symlink":
+        elsewhere = tmp_path / "elsewhere.lock"
+        elsewhere.touch()
+        lock.symlink_to(elsewhere)
+    else:
+        assert isinstance(mode, int)
+        lock.touch()
+        lock.chmod(mode)
+
+    with pytest.raises(QVSError) as exc:
+        await QVSClient(config).__aenter__()
+    assert str(exc.value) == LOGIN_STATE_UNSAFE
+    assert len(respx_mock.calls) == 0
+
+
+@respx.mock(assert_all_mocked=True)
+async def test_without_fcntl_logins_go_ahead_without_the_lock(
+    respx_mock: respx.MockRouter, config: QVSConfig, state_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    qts, _ = _mock_logins(respx_mock)
+    monkeypatch.setattr(login_pause, "_fcntl", None)  # as on Windows
+
+    await QVSClient(config)._login()
+    assert qts.call_count == 1
+    assert not _lock_file(state_dir).exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+@respx.mock(assert_all_mocked=True)
+async def test_state_dir_that_cannot_be_created_skips_the_lock(
+    respx_mock: respx.MockRouter, config: QVSConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    qts, _ = _mock_logins(respx_mock)
+    read_only_home = tmp_path / "read-only-home"
+    read_only_home.mkdir()
+    read_only_home.chmod(0o500)
+    monkeypatch.setenv("QNAP_STATE_DIR", str(read_only_home / "state"))
+    try:
+        await QVSClient(config)._login()  # as before the lock: the login goes ahead
+    finally:
+        read_only_home.chmod(0o700)
+    assert qts.call_count == 1
+    assert not (read_only_home / "state").exists()
 
 
 def test_state_dir_location() -> None:
