@@ -60,14 +60,25 @@ def test_removed_tools_absent():
 
 
 def test_no_subprocess_in_server():
-    """The server never starts processes (no shell, SSH or downloads on its host)."""
+    """No module in the package starts processes (no shell, SSH or downloads on its host)."""
+    import importlib
     import inspect
+    import pkgutil
 
-    from mcp_server_qnap_qvs import qvs_client, server
+    import mcp_server_qnap_qvs
 
-    for module in (server, qvs_client):
+    needles = (
+        "subprocess", "create_subprocess", "Popen", "shell=True", "os.system", "os.popen",
+        "os.exec", "os.spawn", "pty.", "sshpass", "wget",
+    )
+    modules = [mcp_server_qnap_qvs] + [
+        importlib.import_module(info.name)
+        for info in pkgutil.walk_packages(mcp_server_qnap_qvs.__path__, "mcp_server_qnap_qvs.")
+    ]
+    assert len(modules) >= 4
+    for module in modules:
         source = inspect.getsource(module)
-        for needle in ("subprocess", "sshpass", "wget", "os.system"):
+        for needle in needles:
             assert needle not in source, f"{needle} found in {module.__name__}"
 
 
