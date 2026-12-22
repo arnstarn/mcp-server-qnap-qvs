@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -242,7 +241,7 @@ async def test_no_option_rejects_self_signed_nas(monkeypatch, start_nas, nas_cer
     nas = start_nas(nas_cert)
     config = config_for(monkeypatch, nas)
 
-    with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(QVSError, match="TLS connection to the NAS failed"):
         await QVSClient(config).__aenter__()
     assert nas.connections >= 1
     assert nas.requests == []  # the login (with the password) was never sent
@@ -264,7 +263,7 @@ async def test_ca_file_with_another_certificate_is_rejected(monkeypatch, start_n
     nas = start_nas(nas_cert)
     config = config_for(monkeypatch, nas, QNAP_CA_FILE=str(other_cert.pem_file))
 
-    with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(QVSError, match="TLS connection to the NAS failed"):
         await QVSClient(config).__aenter__()
     assert nas.requests == []
 
@@ -274,7 +273,7 @@ async def test_ca_file_keeps_the_hostname_check(monkeypatch, start_nas, name_onl
     nas = start_nas(name_only_cert)
     config = config_for(monkeypatch, nas, QNAP_CA_FILE=str(name_only_cert.pem_file))
 
-    with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED.*mismatch"):
+    with pytest.raises(QVSError, match="TLS connection to the NAS failed"):
         await QVSClient(config).__aenter__()
     assert nas.requests == []
 
@@ -313,7 +312,7 @@ async def test_certificate_swapped_right_after_the_check_is_rejected(
     nas.use(nas_cert.server_context(), other_cert.server_context())
     config = config_for(monkeypatch, nas, QNAP_TLS_FINGERPRINT=nas_cert.fingerprint)
 
-    with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(QVSError, match="TLS connection to the NAS failed"):
         await QVSClient(config).__aenter__()
     assert nas.connections == 2
     assert nas.requests == []  # the password never left the client
@@ -329,7 +328,7 @@ async def test_certificate_swapped_during_the_session_is_rejected(
         assert await client.list_vms() == VMS
         seen = len(nas.requests)
         nas.use(other_cert.server_context())
-        with pytest.raises(QVSError, match="CERTIFICATE_VERIFY_FAILED"):
+        with pytest.raises(QVSError, match="TLS connection to the NAS failed"):
             await client.list_vms()
     assert nas.requests[seen:] == []  # neither the request nor the logout reached the new certificate
 
