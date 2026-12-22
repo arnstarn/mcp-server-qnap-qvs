@@ -78,9 +78,10 @@ The server authenticates to your QNAP's Virtualization Station API using your NA
 | `QNAP_PORT` | HTTPS port (default: `443`) | No |
 | `QNAP_USERNAME` | QTS admin username | Yes |
 | `QNAP_PASSWORD` | QTS admin password | Yes |
-| `QNAP_VERIFY_SSL` | Verify TLS certificate (default: `false`) | No |
+| `QNAP_CA_FILE` | PEM file with the NAS certificate or its CA (see [TLS](#tls)) | No |
+| `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate (see [TLS](#tls)) | No |
 
-Most QNAP devices use self-signed certificates, so `QNAP_VERIFY_SSL=false` is typical. Set it to `true` if you've installed a valid certificate.
+The NAS certificate is always verified. Most QNAP devices use self-signed certificates: set `QNAP_CA_FILE` or `QNAP_TLS_FINGERPRINT` for those, as described in [TLS](#tls).
 
 ### 2. MCP Client ↔ Server (SSE mode only)
 
@@ -93,6 +94,34 @@ When running in **SSE mode** (remote/Docker), the server requires a Bearer token
 - **If you set `MCP_AUTH_TOKEN`**: use that same value as the Bearer token in your MCP client config.
 - **If you don't set it**: the server generates a random token on startup and prints it to the log. Copy it from there.
 - **Stdio mode** (local, default): no token needed — the MCP client runs the server as a local process.
+
+## TLS
+
+The server checks the NAS's TLS certificate before it sends anything, the login included. This cannot be turned off: `QNAP_VERIFY_SSL` was removed, and the server refuses to start if it is set to `false`. Choose how the NAS is trusted, with at most one of these settings:
+
+| Setting | Use it when | What is checked |
+|---------|-------------|-----------------|
+| neither | The NAS has a certificate from a public CA (e.g. Let's Encrypt) for the name in `QNAP_HOST` | System/certifi trust store, and the hostname |
+| `QNAP_CA_FILE` | You have the NAS certificate, or the CA that issued it, as a PEM file, and the certificate names `QNAP_HOST` | Only the certificates in that file, and the hostname |
+| `QNAP_TLS_FINGERPRINT` | The NAS has a self-signed certificate, whatever names it carries | That exact certificate, by its SHA-256 fingerprint |
+
+Get the NAS certificate (use your `QNAP_HOST` and `QNAP_PORT`):
+
+```bash
+openssl s_client -connect nas.example.test:443 </dev/null 2>/dev/null | openssl x509 -outform PEM > nas.pem
+```
+
+Its SHA-256 fingerprint, for `QNAP_TLS_FINGERPRINT` (colons and letter case don't matter):
+
+```bash
+openssl x509 -in nas.pem -noout -fingerprint -sha256 | cut -d= -f2
+```
+
+These commands trust whatever answers, so run them over a network you trust, ideally over SSH on the NAS itself (`-connect localhost:443`).
+
+- With `QNAP_TLS_FINGERPRINT`, the server first reads the certificate in a TLS handshake that sends no data and compares it with the fingerprint. On a match it trusts exactly that certificate for every connection, so a different certificate fails the handshake before any request is sent.
+- In Docker, put the PEM file in the mounted `./config` folder and set `QNAP_CA_FILE=/config/nas.pem`.
+- When the NAS certificate is renewed or replaced, update the setting: until then the server won't connect. An expired certificate is refused in every mode.
 
 ## Configuration
 
@@ -112,7 +141,7 @@ The server runs on your machine. Claude Code spawns it as a subprocess — no ne
         "QNAP_HOST": "your-nas.local",
         "QNAP_USERNAME": "admin",
         "QNAP_PASSWORD": "your-password",
-        "QNAP_VERIFY_SSL": "false"
+        "QNAP_TLS_FINGERPRINT": "AB:CD:EF:...:89"
       }
     }
   }
@@ -134,7 +163,7 @@ docker run -d \
   -e QNAP_HOST=localhost \
   -e QNAP_USERNAME=admin \
   -e QNAP_PASSWORD=your-password \
-  -e QNAP_VERIFY_SSL=false \
+  -e QNAP_TLS_FINGERPRINT=AB:CD:EF:...:89 \
   -e MCP_AUTH_TOKEN=your-secret-token \
   ghcr.io/arnstarn/mcp-server-qnap-qvs:latest
 
@@ -168,7 +197,7 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 
 1. Open Container Station on your QNAP NAS
 2. Pull `ghcr.io/arnstarn/mcp-server-qnap-qvs:latest` or import the `docker-compose.yml`
-3. Set environment variables (`QNAP_HOST=localhost`, `QNAP_USERNAME`, `QNAP_PASSWORD`, `MCP_AUTH_TOKEN`)
+3. Set environment variables (`QNAP_HOST=localhost`, `QNAP_USERNAME`, `QNAP_PASSWORD`, `MCP_AUTH_TOKEN`, and `QNAP_TLS_FINGERPRINT` or `QNAP_CA_FILE`: see [TLS](#tls))
 4. The server runs on port 8445 — connect from any MCP client on your network
 
 ## Environment Variables Reference
@@ -179,7 +208,8 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 | `QNAP_PORT` | NAS HTTPS port | `443` | Both modes |
 | `QNAP_USERNAME` | QTS admin username | — | Both modes |
 | `QNAP_PASSWORD` | QTS admin password | — | Both modes |
-| `QNAP_VERIFY_SSL` | Verify TLS cert | `false` | Both modes |
+| `QNAP_CA_FILE` | PEM file to trust for the NAS certificate ([TLS](#tls)) | — | Both modes |
+| `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate ([TLS](#tls)) | — | Both modes |
 | `MCP_TRANSPORT` | Transport mode: `stdio` or `sse` | `stdio` | — |
 | `MCP_HOST` | SSE listen address | `0.0.0.0` | SSE only |
 | `MCP_PORT` | SSE listen port | `8445` | SSE only |

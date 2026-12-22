@@ -22,9 +22,11 @@ This MCP server connects to your QNAP NAS using admin credentials. Keep these sa
 
 ### Self-Signed TLS
 
-QNAP NAS devices commonly use self-signed certificates. The `QNAP_VERIFY_SSL=false` setting
-disables certificate verification. If you have a valid TLS certificate on your NAS, set
-`QNAP_VERIFY_SSL=true`.
+QNAP NAS devices commonly use self-signed certificates. The server always verifies the NAS
+certificate before it sends the admin login; there is no setting that turns verification off
+(`QNAP_VERIFY_SSL` was removed, and `QNAP_VERIFY_SSL=false` stops the server at startup). For a
+self-signed certificate, set `QNAP_CA_FILE` (the NAS certificate or its CA, as PEM) or
+`QNAP_TLS_FINGERPRINT` (its SHA-256 fingerprint). See "TLS" in the README.
 
 ### Destructive Operations
 

@@ -18,7 +18,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from .config import QVSConfig
+from .config import QVSConfig, load_tls_settings
 from .qvs_client import QVSClient, QVSError
 
 logger = logging.getLogger(__name__)
@@ -1081,6 +1081,13 @@ def main() -> None:
     # query string, so keep the HTTP client libraries at WARNING.
     for noisy in ("httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    # Refuse to start on a TLS setting that would weaken or contradict certificate checks.
+    try:
+        load_tls_settings()
+    except ValueError as e:
+        logger.error("%s", e)
+        raise SystemExit(1) from None
 
     transport = os.environ.get("MCP_TRANSPORT", "stdio").lower()
     if transport == "sse":
