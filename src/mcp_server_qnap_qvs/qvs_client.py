@@ -27,11 +27,13 @@ import math
 import re
 import ssl
 import time
+from string import Formatter
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
-from . import login_pause, tls
+from . import login_pause, tls, validate
 from .config import BAD_CA_FILE, QVSConfig
 
 logger = logging.getLogger(__name__)
@@ -170,6 +172,28 @@ def _paused_message(remaining: float, reason: str | None) -> str:
         f"Not logging in again for {max(1, math.ceil(remaining))}s after a refused login ({why}); "
         "fix the account or wait, to avoid a QNAP IP block"
     )
+
+
+def _api_path(template: str, **ids: str | int) -> str:
+    """Build a QVS API path from a fixed template and its id segments.
+
+    Every ``{name}`` in the template is filled from the keyword argument of that name. Each
+    one is checked here again, whatever the caller checked before: it must be a numeric id
+    (1 to 12 ASCII digits, or an int >= 0), and it is percent-encoded with nothing kept
+    safe, so a segment can never add a path part, a query or a fragment. A bad id raises
+    QVSError with a fixed message before any request. Query parameters go through httpx
+    ``params=``, never into this path.
+    """
+    fields = {field for _, field, _, _ in Formatter().parse(template) if field is not None}
+    if not template.startswith("/qvs/") or fields != set(ids):
+        raise ValueError("QVS API path template and segments do not match")  # a bug in this module
+    segments: dict[str, str] = {}
+    for field, value in ids.items():
+        try:
+            segments[field] = quote(validate.object_id(value, field), safe="")
+        except validate.InvalidArgument as e:
+            raise QVSError(str(e)) from None
+    return template.format(**segments)
 
 
 class QVSClient:
@@ -473,82 +497,82 @@ class QVSClient:
 
     async def list_vms(self) -> dict[str, Any]:
         """List all virtual machines."""
-        return await self._request("GET", "/qvs/vms")
+        return await self._request("GET", _api_path("/qvs/vms"))
 
     async def create_vm(self, **fields: Any) -> dict[str, Any]:
         """Create a new VM."""
-        return await self._request("POST", "/qvs/vms", json=fields)
+        return await self._request("POST", _api_path("/qvs/vms"), json=fields)
 
     async def get_vm(self, vm_id: str) -> dict[str, Any]:
         """Get details of a specific VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}", vm_id=vm_id))
 
     async def get_vm_states(self) -> dict[str, Any]:
         """Get lightweight state info for all VMs."""
-        return await self._request("GET", "/qvs/vms/states")
+        return await self._request("GET", _api_path("/qvs/vms/states"))
 
     async def start_vm(self, vm_id: str) -> dict[str, Any]:
         """Start a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/start")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/start", vm_id=vm_id))
 
     async def shutdown_vm(self, vm_id: str) -> dict[str, Any]:
         """Graceful shutdown of a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/shutdown")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/shutdown", vm_id=vm_id))
 
     async def force_shutdown_vm(self, vm_id: str) -> dict[str, Any]:
         """Force shutdown a VM immediately."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/forceshutdown")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/forceshutdown", vm_id=vm_id))
 
     async def reset_vm(self, vm_id: str) -> dict[str, Any]:
         """Reset/restart a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/reset")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/reset", vm_id=vm_id))
 
     async def suspend_vm(self, vm_id: str) -> dict[str, Any]:
         """Suspend a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/suspend")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/suspend", vm_id=vm_id))
 
     async def resume_vm(self, vm_id: str) -> dict[str, Any]:
         """Resume a suspended VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/resume")
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/resume", vm_id=vm_id))
 
     async def get_vm_ips(self, vm_id: str) -> dict[str, Any]:
         """Get IP addresses assigned to a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/ips")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/ips", vm_id=vm_id))
 
     # ── Disk Operations ───────────────────────────────────────────
 
     async def list_vm_disks(self, vm_id: str) -> dict[str, Any]:
         """List disks attached to a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/disks")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/disks", vm_id=vm_id))
 
     # ── VM Hardware Info ──────────────────────────────────────────
 
     async def get_vm_adapters(self, vm_id: str) -> dict[str, Any]:
         """Get network adapters (interfaces) for a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/adapters")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/adapters", vm_id=vm_id))
 
     async def get_vm_graphics(self, vm_id: str) -> dict[str, Any]:
         """Get graphics/VNC console info for a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/graphics")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/graphics", vm_id=vm_id))
 
     async def get_vm_cdroms(self, vm_id: str) -> dict[str, Any]:
         """Get CD-ROM drives for a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/cdroms")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/cdroms", vm_id=vm_id))
 
     async def get_vm_usbs(self, vm_id: str) -> dict[str, Any]:
         """Get USB passthrough devices for a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/usbs")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/usbs", vm_id=vm_id))
 
     # ── Images / ISOs ─────────────────────────────────────────────
 
     async def list_images(self) -> dict[str, Any]:
         """List available ISO images on the NAS."""
-        return await self._request("GET", "/qvs/images")
+        return await self._request("GET", _api_path("/qvs/images"))
 
     async def check_iso(self, iso_path: str) -> dict[str, Any]:
         """Check for available ISOs at a shared folder path."""
         return await self._request(
-            "POST", "/qvs/vms/check_iso", json={"isoPath": iso_path}
+            "POST", _api_path("/qvs/vms/check_iso"), json={"isoPath": iso_path}
         )
 
     # ── VM Import ─────────────────────────────────────────────────
@@ -556,100 +580,108 @@ class QVSClient:
     async def import_check(self, path: str) -> dict[str, Any]:
         """Check an import source (OVA/OVF/VMDK)."""
         return await self._request(
-            "POST", "/qvs/vms/import_check", json={"path": path}
+            "POST", _api_path("/qvs/vms/import_check"), json={"path": path}
         )
 
     async def import_config(self, path: str) -> dict[str, Any]:
         """Get import configuration for a VM file."""
         return await self._request(
-            "POST", "/qvs/vms/import_config", json={"path": path}
+            "POST", _api_path("/qvs/vms/import_config"), json={"path": path}
         )
 
     async def import_vm(self, **fields: Any) -> dict[str, Any]:
         """Import a VM from an OVA/OVF file."""
-        return await self._request("POST", "/qvs/vms/import_vm", json=fields)
+        return await self._request("POST", _api_path("/qvs/vms/import_vm"), json=fields)
 
     # ── Logs ──────────────────────────────────────────────────────
 
     async def get_logs(self, limit: int = 50, page: int = 1) -> dict[str, Any]:
         """Get QVS event/audit logs."""
-        return await self._request("GET", "/qvs/logs", params={"limit": limit, "page": page})
+        return await self._request("GET", _api_path("/qvs/logs"), params={"limit": limit, "page": page})
 
     # ── VM CRUD ────────────────────────────────────────────────────
 
     async def update_vm(self, vm_id: str, **fields: Any) -> dict[str, Any]:
         """Update VM settings (PATCH). VM should be stopped for most changes."""
-        return await self._request("PATCH", f"/qvs/vms/{vm_id}", json=fields)
+        return await self._request("PATCH", _api_path("/qvs/vms/{vm_id}", vm_id=vm_id), json=fields)
 
     async def delete_vm(self, vm_id: str) -> dict[str, Any]:
         """Delete/destroy a VM permanently."""
-        return await self._request("DELETE", f"/qvs/vms/{vm_id}")
+        return await self._request("DELETE", _api_path("/qvs/vms/{vm_id}", vm_id=vm_id))
 
     async def clone_vm(self, vm_id: str, name: str) -> dict[str, Any]:
         """Clone a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/clone", json={"name": name})
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/clone", vm_id=vm_id), json={"name": name})
 
     async def export_vm(self, vm_id: str, path: str) -> dict[str, Any]:
         """Export a VM to a path on the NAS."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/export", json={"path": path})
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/export", vm_id=vm_id), json={"path": path})
 
     # ── Disk CRUD ─────────────────────────────────────────────────
 
     async def update_disk(self, vm_id: str, disk_id: str, **fields: Any) -> dict[str, Any]:
         """Update a disk (e.g. resize). VM should be stopped."""
-        return await self._request("PATCH", f"/qvs/vms/{vm_id}/disks/{disk_id}", json=fields)
+        path = _api_path("/qvs/vms/{vm_id}/disks/{disk_id}", vm_id=vm_id, disk_id=disk_id)
+        return await self._request("PATCH", path, json=fields)
 
     async def delete_disk(self, vm_id: str, disk_id: str) -> dict[str, Any]:
         """Delete/detach a disk from a VM."""
-        return await self._request("DELETE", f"/qvs/vms/{vm_id}/disks/{disk_id}")
+        path = _api_path("/qvs/vms/{vm_id}/disks/{disk_id}", vm_id=vm_id, disk_id=disk_id)
+        return await self._request("DELETE", path)
 
     # ── Network Adapter CRUD ──────────────────────────────────────
 
     async def add_adapter(self, vm_id: str, **fields: Any) -> dict[str, Any]:
         """Add a network adapter to a VM."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/adapters", json=fields)
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/adapters", vm_id=vm_id), json=fields)
 
     async def update_adapter(self, vm_id: str, adapter_id: str, **fields: Any) -> dict[str, Any]:
         """Update a network adapter on a VM."""
-        return await self._request("PATCH", f"/qvs/vms/{vm_id}/adapters/{adapter_id}", json=fields)
+        path = _api_path("/qvs/vms/{vm_id}/adapters/{adapter_id}", vm_id=vm_id, adapter_id=adapter_id)
+        return await self._request("PATCH", path, json=fields)
 
     async def delete_adapter(self, vm_id: str, adapter_id: str) -> dict[str, Any]:
         """Remove a network adapter from a VM."""
-        return await self._request("DELETE", f"/qvs/vms/{vm_id}/adapters/{adapter_id}")
+        path = _api_path("/qvs/vms/{vm_id}/adapters/{adapter_id}", vm_id=vm_id, adapter_id=adapter_id)
+        return await self._request("DELETE", path)
 
     # ── CDROM Operations ──────────────────────────────────────────
 
     async def update_cdrom(self, vm_id: str, cdrom_id: str, **fields: Any) -> dict[str, Any]:
         """Update a CD-ROM (mount/unmount ISO)."""
-        return await self._request("PATCH", f"/qvs/vms/{vm_id}/cdroms/{cdrom_id}", json=fields)
+        path = _api_path("/qvs/vms/{vm_id}/cdroms/{cdrom_id}", vm_id=vm_id, cdrom_id=cdrom_id)
+        return await self._request("PATCH", path, json=fields)
 
     # ── Shutdown Progress ─────────────────────────────────────────
 
     async def get_stopping_progress(self) -> dict[str, Any]:
         """Get shutdown progress for all VMs."""
-        return await self._request("GET", "/qvs/vms/stopping_progress")
+        return await self._request("GET", _api_path("/qvs/vms/stopping_progress"))
 
     # ── Snapshot Operations ───────────────────────────────────────
 
     async def list_snapshots(self, vm_id: str) -> dict[str, Any]:
         """List snapshots for a VM."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/snapshots")
+        return await self._request("GET", _api_path("/qvs/vms/{vm_id}/snapshots", vm_id=vm_id))
 
     async def create_snapshot(self, vm_id: str, name: str | None = None) -> dict[str, Any]:
         """Create a snapshot of a VM."""
         data: dict[str, Any] = {}
         if name:
             data["name"] = name
-        return await self._request("POST", f"/qvs/vms/{vm_id}/snapshots", json=data)
+        return await self._request("POST", _api_path("/qvs/vms/{vm_id}/snapshots", vm_id=vm_id), json=data)
 
     async def get_snapshot(self, vm_id: str, snapshot_id: str) -> dict[str, Any]:
         """Get details of a specific snapshot."""
-        return await self._request("GET", f"/qvs/vms/{vm_id}/snapshots/{snapshot_id}")
+        path = _api_path("/qvs/vms/{vm_id}/snapshots/{snapshot_id}", vm_id=vm_id, snapshot_id=snapshot_id)
+        return await self._request("GET", path)
 
     async def revert_snapshot(self, vm_id: str, snapshot_id: str) -> dict[str, Any]:
         """Revert a VM to a snapshot."""
-        return await self._request("POST", f"/qvs/vms/{vm_id}/snapshots/{snapshot_id}/revert")
+        path = _api_path("/qvs/vms/{vm_id}/snapshots/{snapshot_id}/revert", vm_id=vm_id, snapshot_id=snapshot_id)
+        return await self._request("POST", path)
 
     async def delete_snapshot(self, vm_id: str, snapshot_id: str) -> dict[str, Any]:
         """Delete a snapshot."""
-        return await self._request("DELETE", f"/qvs/vms/{vm_id}/snapshots/{snapshot_id}")
+        path = _api_path("/qvs/vms/{vm_id}/snapshots/{snapshot_id}", vm_id=vm_id, snapshot_id=snapshot_id)
+        return await self._request("DELETE", path)
