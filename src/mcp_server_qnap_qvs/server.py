@@ -21,10 +21,11 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import StrictInt
 
 from . import validate
-from .config import QVSConfig, load_tls_settings
+from .config import QVSConfig, load_allowed_shares, load_tls_settings
 from .qvs_client import QVSClient, QVSError
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ class BearerTokenVerifier:
             self._generated = False
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if token == self.token:
+        if secrets.compare_digest(token.encode("utf-8"), self.token.encode("utf-8")):
             return AccessToken(
                 token=token,
                 client_id="mcp-client",
@@ -133,11 +134,27 @@ def _safe(fn: _F) -> _F:
     return wrapper  # type: ignore[return-value]
 
 
-def _tool() -> Callable[[_F], _F]:
-    """Register a tool, wrapped by _safe."""
+def _tool(title: str, *, read_only: bool = False, destructive: bool | None = None) -> Callable[[_F], _F]:
+    """Register a tool, wrapped by _safe, with a title and MCP tool annotations.
+
+    Every tool talks only to the one NAS in the configuration, so openWorldHint is False. A
+    read-only tool (read_only=True) is also idempotent; every other tool must say whether it can
+    destroy or disrupt something (destructive=True or False). MCP clients use these hints to decide
+    when to ask the user before a call; the confirm=true preview is no such approval, because the
+    model sets it itself.
+    """
+    if read_only == (destructive is not None):
+        raise ValueError("a tool is either read_only=True or says destructive=True/False")  # a bug here
+    annotations = ToolAnnotations(
+        title=title,
+        readOnlyHint=read_only,
+        destructiveHint=bool(destructive),
+        idempotentHint=True if read_only else None,
+        openWorldHint=False,
+    )
 
     def register(fn: _F) -> _F:
-        mcp.tool()(_safe(fn))
+        mcp.tool(title=title, annotations=annotations)(_safe(fn))
         return fn
 
     return register
@@ -163,10 +180,20 @@ def _checked_arguments() -> Iterator[None]:
         raise ToolError(str(e)) from None
 
 
+def _nas_path(value: str, param: str) -> str:
+    """validate.nas_path, then the share allow-list if QNAP_ALLOWED_SHARES is set.
+
+    Every path argument of every tool goes through here. The allow-list comes from the
+    environment or ENV_FILE only, never from a tool argument.
+    """
+    path = validate.nas_path(value, param)
+    return validate.share_allowed(path, param, load_allowed_shares())
+
+
 # ── Read-Only Tools ───────────────────────────────────────────────
 
 
-@_tool()
+@_tool("List VMs", read_only=True)
 async def list_vms() -> str:
     """List all virtual machines on the QNAP NAS with their status.
 
@@ -180,7 +207,7 @@ async def list_vms() -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM details", read_only=True)
 async def get_vm(vm_id: str) -> str:
     """Get detailed information about a specific virtual machine.
 
@@ -197,7 +224,7 @@ async def get_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM states", read_only=True)
 async def get_vm_states() -> str:
     """Get a lightweight status overview of all VMs.
 
@@ -212,7 +239,7 @@ async def get_vm_states() -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM IP addresses", read_only=True)
 async def get_vm_ips(vm_id: str) -> str:
     """Get the IP addresses assigned to a virtual machine.
 
@@ -245,7 +272,7 @@ async def get_vm_ips(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("List VM disks", read_only=True)
 async def list_vm_disks(vm_id: str) -> str:
     """List all disks attached to a virtual machine.
 
@@ -265,7 +292,7 @@ async def list_vm_disks(vm_id: str) -> str:
 # ── VM Hardware Info Tools ────────────────────────────────────────
 
 
-@_tool()
+@_tool("Get VM network adapters", read_only=True)
 async def get_vm_adapters(vm_id: str) -> str:
     """Get network adapters for a virtual machine.
 
@@ -284,7 +311,7 @@ async def get_vm_adapters(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM console (VNC) info", read_only=True)
 async def get_vm_graphics(vm_id: str) -> str:
     """Get graphics/VNC console info for a virtual machine.
 
@@ -303,7 +330,7 @@ async def get_vm_graphics(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM CD-ROM drives", read_only=True)
 async def get_vm_cdroms(vm_id: str) -> str:
     """Get CD-ROM drives and mounted ISOs for a virtual machine.
 
@@ -320,7 +347,7 @@ async def get_vm_cdroms(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM USB devices", read_only=True)
 async def get_vm_usbs(vm_id: str) -> str:
     """Get USB passthrough devices attached to a virtual machine.
 
@@ -340,7 +367,7 @@ async def get_vm_usbs(vm_id: str) -> str:
 # ── Images / ISOs ────────────────────────────────────────────────
 
 
-@_tool()
+@_tool("List ISO images", read_only=True)
 async def list_images() -> str:
     """List ISO images available on the QNAP NAS for mounting to VMs."""
     try:
@@ -351,7 +378,7 @@ async def list_images() -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Scan a folder for ISO files", read_only=True)
 async def check_iso(path: str = "shared://ISO/") -> str:
     """Scan a shared folder for available ISO files.
 
@@ -362,7 +389,7 @@ async def check_iso(path: str = "shared://ISO/") -> str:
         path: Folder to scan, starting with shared:// or app_volume:// (default: shared://ISO/)
     """
     with _checked_arguments():
-        path = validate.nas_path(path, "path")
+        path = _nas_path(path, "path")
     try:
         client = await _get_client()
         result = await client.check_iso(path)
@@ -371,7 +398,7 @@ async def check_iso(path: str = "shared://ISO/") -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Import VM from file", destructive=True)
 async def import_vm_file(
     path: str,
     name: str = "",
@@ -388,7 +415,7 @@ async def import_vm_file(
         confirm: Must be true to execute. Returns a preview otherwise.
     """
     with _checked_arguments():
-        path = validate.nas_path(path, "path")
+        path = _nas_path(path, "path")
         name = validate.name(name, "name", optional=True)
     if not confirm:
         return _json({
@@ -415,7 +442,7 @@ async def import_vm_file(
 # ── Logs ─────────────────────────────────────────────────────────
 
 
-@_tool()
+@_tool("Get Virtualization Station logs", read_only=True)
 async def get_qvs_logs(limit: StrictInt = 50, page: StrictInt = 1) -> str:
     """Get Virtualization Station event and audit logs.
 
@@ -439,7 +466,7 @@ async def get_qvs_logs(limit: StrictInt = 50, page: StrictInt = 1) -> str:
 # ── Clone / Export ───────────────────────────────────────────────
 
 
-@_tool()
+@_tool("Clone VM", destructive=False)
 async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Clone a virtual machine.
 
@@ -469,7 +496,7 @@ async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Export VM", destructive=True)
 async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Export a virtual machine to a path on the NAS.
 
@@ -482,7 +509,7 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
     """
     with _checked_arguments():
         vm_id = validate.object_id(vm_id, "vm_id")
-        path = validate.nas_path(path, "path")
+        path = _nas_path(path, "path")
     if not confirm:
         return _json({
             "warning": f"This will export VM {vm_id} to '{path}'. Set confirm=true to proceed.",
@@ -501,7 +528,7 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
 # ── VM Create / Update / Delete ───────────────────────────────────
 
 
-@_tool()
+@_tool("Create VM", destructive=False)
 async def create_vm(
     name: str,
     cores: StrictInt = 2,
@@ -586,7 +613,7 @@ async def create_vm(
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Update VM settings", destructive=True)
 async def update_vm(
     vm_id: str,
     name: str = "",
@@ -653,7 +680,7 @@ async def update_vm(
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Delete VM", destructive=True)
 async def delete_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Permanently delete a virtual machine and its disk images.
 
@@ -682,7 +709,7 @@ async def delete_vm(vm_id: str, confirm: bool = False) -> str:
 # ── Disk Update / Delete ─────────────────────────────────────────
 
 
-@_tool()
+@_tool("Resize VM disk", destructive=True)
 async def resize_disk(vm_id: str, disk_id: str, size_gb: StrictInt, confirm: bool = False) -> str:
     """DESTRUCTIVE: Resize a virtual disk (expand only).
 
@@ -717,7 +744,7 @@ async def resize_disk(vm_id: str, disk_id: str, size_gb: StrictInt, confirm: boo
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Delete VM disk", destructive=True)
 async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Remove and delete a disk from a virtual machine.
 
@@ -752,7 +779,7 @@ async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
 # ── Mount/Unmount ISO ────────────────────────────────────────────
 
 
-@_tool()
+@_tool("Mount ISO on VM", destructive=False)
 async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Mount an ISO image to a VM's CD-ROM drive.
 
@@ -765,7 +792,7 @@ async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = 
     with _checked_arguments():
         vm_id = validate.object_id(vm_id, "vm_id")
         cdrom_id = validate.object_id(cdrom_id, "cdrom_id")
-        image_path = validate.nas_path(image_path, "image_path")
+        image_path = _nas_path(image_path, "image_path")
     if not confirm:
         return _json({
             "warning": f"This will mount '{image_path}' to CD-ROM {cdrom_id} on VM {vm_id}. Set confirm=true.",
@@ -782,7 +809,7 @@ async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = 
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Eject ISO from VM", destructive=True)
 async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Unmount/eject an ISO from a VM's CD-ROM drive.
 
@@ -812,7 +839,7 @@ async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
 # ── Analysis / Summary ───────────────────────────────────────────
 
 
-@_tool()
+@_tool("Get VM and host overview", read_only=True)
 async def get_overview() -> str:
     """Get a summary dashboard of all VMs and resource usage.
 
@@ -945,7 +972,7 @@ async def get_overview() -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Get VM shutdown progress", read_only=True)
 async def get_stopping_progress() -> str:
     """Get the shutdown progress for all VMs.
 
@@ -962,7 +989,7 @@ async def get_stopping_progress() -> str:
 # ── VM Lifecycle Tools (require confirm=true) ─────────────────────
 
 
-@_tool()
+@_tool("Start VM", destructive=False)
 async def start_vm(vm_id: str) -> str:
     """Start a stopped or suspended virtual machine.
 
@@ -979,7 +1006,7 @@ async def start_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Shut down VM", destructive=True)
 async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Gracefully shut down a running virtual machine.
 
@@ -1006,7 +1033,7 @@ async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Force-stop VM", destructive=True)
 async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Immediately force-stop a virtual machine.
 
@@ -1033,7 +1060,7 @@ async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Reset VM", destructive=True)
 async def reset_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Reset (hard restart) a virtual machine.
 
@@ -1060,7 +1087,7 @@ async def reset_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Suspend VM", destructive=True)
 async def suspend_vm(vm_id: str) -> str:
     """Suspend a running virtual machine to memory.
 
@@ -1079,7 +1106,7 @@ async def suspend_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Resume VM", destructive=False)
 async def resume_vm(vm_id: str) -> str:
     """Resume a suspended virtual machine.
 
@@ -1099,7 +1126,7 @@ async def resume_vm(vm_id: str) -> str:
 # ── Snapshot Tools ────────────────────────────────────────────────
 
 
-@_tool()
+@_tool("List VM snapshots", read_only=True)
 async def list_snapshots(vm_id: str) -> str:
     """List all snapshots for a virtual machine.
 
@@ -1116,7 +1143,7 @@ async def list_snapshots(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Create VM snapshot", destructive=False)
 async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> str:
     """DESTRUCTIVE: Create a snapshot of a virtual machine.
 
@@ -1145,7 +1172,7 @@ async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> 
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Revert VM to snapshot", destructive=True)
 async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Revert a virtual machine to a previous snapshot.
 
@@ -1178,7 +1205,7 @@ async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         raise ToolError(str(e)) from None
 
 
-@_tool()
+@_tool("Delete VM snapshot", destructive=True)
 async def delete_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Delete a snapshot permanently.
 

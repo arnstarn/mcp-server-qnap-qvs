@@ -38,6 +38,9 @@ async def test_no_secret_in_any_log_record_at_debug(
 ) -> None:
     """Every logger, httpx and httpcore included, at DEBUG, without main()'s logging set-up."""
     caplog.set_level(logging.DEBUG)
+    # main() (called by other tests) holds the HTTP loggers at WARNING; open them up here.
+    for name in ("httpx", "httpcore"):
+        caplog.set_level(logging.DEBUG, logger=name)
     _mock_logins(respx_mock)
     respx_mock.get(f"{BASE}/qvs/vms").mock(return_value=httpx.Response(200, json=VMS))
     respx_mock.get(f"{BASE}/cgi-bin/management/manaRequest.cgi").mock(
@@ -120,3 +123,14 @@ def test_dockerfile_is_pinned_and_unprivileged() -> None:
     assert from_lines and all("@sha256:" in line for line in from_lines)
     user_lines = [line.split()[1] for line in dockerfile.splitlines() if line.startswith("USER ")]
     assert user_lines and user_lines[-1] not in ("root", "0")
+
+
+async def test_sse_token_compare_is_constant_time() -> None:
+    verifier = server.BearerTokenVerifier.__new__(server.BearerTokenVerifier)
+    verifier.token = "right-token"
+    assert await verifier.verify_token("right-token") is not None
+    assert await verifier.verify_token("wrong-token") is None
+    assert await verifier.verify_token("") is None
+    import inspect
+
+    assert "compare_digest" in inspect.getsource(server.BearerTokenVerifier.verify_token)

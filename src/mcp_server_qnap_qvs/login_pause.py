@@ -13,11 +13,18 @@ logins. The pause is therefore also kept in a small file:
 A directory or file that another user owns, or that group or others can write to, is not trusted:
 reading it raises UnsafeStateError and the caller does not log in (fail closed). A missing or
 unreadable-as-JSON file means no pause.
+
+Beside each pause file sits a lock file with the same hash and the suffix ``.lock`` (mode 0600,
+always left in place, never holds data). A login holds an exclusive ``flock`` on it from reading
+the pause file until the pause file is written or removed, so server processes that start at the
+same moment log in one at a time, and each one sees a refusal the one before it got. Where there
+is no ``fcntl`` (Windows), or the state directory can't be created, logins go ahead without it.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -25,8 +32,15 @@ import math
 import os
 import secrets
 import stat
+import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows: no flock, so logins are not serialised across processes there
+    _fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +60,9 @@ _POSIX = hasattr(os, "getuid")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # a FIFO planted in place of the file must not hang us
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_LOCK_POLL_SECONDS = 0.05
+# Opening the lock file fails with these where the state directory is read-only: log in without it.
+_LOCK_READ_ONLY_ERRORS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 
 class UnsafeStateError(Exception):
@@ -70,9 +87,18 @@ def state_dir(environ: Mapping[str, str] | None = None) -> str:
     return os.path.join(os.path.expanduser("~"), ".local", "state", APP_DIR_NAME)
 
 
+def _account_hash(host: str, port: int, username: str) -> str:
+    return hashlib.sha256(f"{host}:{port}:{username}".encode()).hexdigest()
+
+
 def file_name(host: str, port: int, username: str) -> str:
     """The file for one NAS account: a hash, so the user name does not show in a directory listing."""
-    return hashlib.sha256(f"{host}:{port}:{username}".encode()).hexdigest() + ".json"
+    return _account_hash(host, port, username) + ".json"
+
+
+def lock_name(host: str, port: int, username: str) -> str:
+    """The login lock file for one NAS account: the same hash as its pause file."""
+    return _account_hash(host, port, username) + ".lock"
 
 
 def _current_uid() -> int:
@@ -98,6 +124,7 @@ class PauseFile:
         self.directory = directory
         self.name = file_name(host, port, username)
         self.path = os.path.join(directory, self.name)
+        self.lock_path = os.path.join(directory, lock_name(host, port, username))
 
     def read(self, now: float, longest: float) -> Pause | None:
         """The pause in force at ``now`` (epoch seconds), or None.
@@ -158,6 +185,47 @@ class PauseFile:
         except (OSError, UnsafeStateError):
             logger.warning("Could not remove the login pause file in %s", self.directory)
 
+    def open_lock(self) -> LoginLock | None:
+        """Open this account's login lock file, creating it with mode 0600 if needed.
+
+        Returns None where logins go ahead without the lock: no ``fcntl`` (Windows), or the state
+        directory can't be created or written (e.g. a read-only home). Raises UnsafeStateError if
+        the directory or the lock file is not private to this user, as for the pause file.
+        """
+        if _fcntl is None:
+            return None
+        try:
+            self._directory_ok(create=True)
+        except OSError as e:
+            logger.warning(
+                "Could not create the state directory %s (%s); logging in without the login lock",
+                self.directory, type(e).__name__,
+            )
+            return None
+        flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+        except OSError as e:
+            if e.errno in _LOCK_READ_ONLY_ERRORS:
+                logger.warning(
+                    "Could not create the login lock file in %s (%s); logging in without it",
+                    self.directory, type(e).__name__,
+                )
+                return None
+            raise UnsafeStateError("cannot open the lock file") from e  # a symlink (ELOOP), ...
+        try:
+            st = os.fstat(fd)
+            _check_private(st, directory=False)
+            if _POSIX and stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)  # exactly 0600, whatever the umask
+        except OSError as e:
+            os.close(fd)
+            raise UnsafeStateError("cannot check the lock file") from e
+        except BaseException:
+            os.close(fd)
+            raise
+        return LoginLock(fd)
+
     def _directory_ok(self, *, create: bool) -> bool:
         """True if the directory exists and is private; False if it is missing and not created.
 
@@ -181,6 +249,45 @@ class PauseFile:
             raise UnsafeStateError("cannot check the state directory") from e
         _check_private(st, directory=True)
         return True
+
+
+class LoginLock:
+    """An open login lock file. ``wait`` takes an exclusive flock on it; ``close`` releases it."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._stop = threading.Event()
+
+    def wait(self, timeout: float) -> bool:
+        """Poll for the lock (flock with LOCK_NB) until it is ours (True), or until ``timeout``
+        seconds have passed or ``cancel`` was called (False).
+
+        This blocks between polls: run it in a worker thread. Raises OSError if the file system
+        can't lock the file at all.
+        """
+        assert _fcntl is not None  # open_lock returns no LoginLock without fcntl
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _fcntl.flock(self._fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:  # another process (or another login here) holds it
+                pass
+            left = deadline - time.monotonic()
+            if left <= 0 or self._stop.is_set():
+                return False
+            self._stop.wait(min(_LOCK_POLL_SECONDS, left))
+
+    def cancel(self) -> None:
+        """Make a running ``wait`` stop at its next poll. Thread-safe."""
+        self._stop.set()
+
+    def close(self) -> None:
+        """Close the file, which releases the lock if it is held. Safe to call more than once."""
+        fd, self._fd = self._fd, -1
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _parse(raw: bytes, now: float, longest: float) -> Pause | None:

@@ -22,7 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult, TextContent
 
 from mcp_server_qnap_qvs import qvs_client, server, validate
-from mcp_server_qnap_qvs.config import QVSConfig
+from mcp_server_qnap_qvs.config import QVSConfig, load_allowed_shares
 from mcp_server_qnap_qvs.qvs_client import QVSClient, QVSError, _api_path
 
 BASE = "https://nas.example.test:443"
@@ -38,6 +38,8 @@ ATTACKS: list[str] = [
     "%2e%2e%2f", "%252e%252e%252f", "%2f", "..\\x",
     # Control characters, padding, signs, exponents
     "7\x00", "7\n", " 7", "7 ", "-1", "1e3",
+    # Zero and leading zeros: ids start at 1
+    "0", "007",
     # Unicode digits: fullwidth seven, Arabic-Indic seven
     "７", "٧",
     # Paths outside the allowed forms
@@ -88,8 +90,8 @@ KEEP: dict[tuple[str, str], int] = {
 # Attack strings that are ordinary text for a free-text parameter. Such values only ever go
 # into a JSON body, never into a URL: test_free_text_never_changes_the_url checks that.
 LEGITIMATE_TEXT: dict[str, set[str]] = {
-    "name": {"1e3"},
-    "description": {" 7", "7 ", "-1", "1e3", ""},
+    "name": {"1e3", "0", "007"},
+    "description": {" 7", "7 ", "-1", "1e3", "0", "007", ""},
 }
 # Parameters where "" means "keep the current value" or "let QVS choose".
 EMPTY_MEANS_DEFAULT = {
@@ -397,7 +399,7 @@ async def test_headline_attack_is_refused(no_nas: list[httpx.Request]) -> None:
 # ── validate.py ───────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("value", ["0", "7", "1766275200", "999999999999", 0, 7, 1766275200])
+@pytest.mark.parametrize("value", ["1", "7", "10", "1766275200", "999999999999", 1, 7, 1766275200, 999999999999])
 def test_id_valid(value: Any) -> None:
     assert validate.object_id(value, "vm_id") == str(value)
 
@@ -407,12 +409,14 @@ def test_id_valid(value: Any) -> None:
     [
         "", " 7", "7 ", "7\n", "+7", "-7", "0x7", "7.0", "1e3", "1_000", "1234567890123", "７", "٧",
         "²", "7​", -1, 10**12, True, False, 7.0, None, b"7",
+        # Ids start at 1: no zero, no leading zeros
+        "0", "00", "07", "000000000007", "0" * 12, 0,
     ],
 )
 def test_id_invalid(value: Any) -> None:
     with pytest.raises(validate.InvalidArgument) as excinfo:
         validate.object_id(value, "disk_id")
-    assert str(excinfo.value) == "disk_id must be a numeric id: 1 to 12 digits 0-9, nothing else"
+    assert str(excinfo.value) == "disk_id must be a numeric id: 1 to 12 digits 0-9, no leading zero, nothing else"
     assert isinstance(excinfo.value, ValueError)
 
 
@@ -538,11 +542,11 @@ def test_api_path_builds_and_encodes() -> None:
     assert path == "/qvs/vms/7/snapshots/1766275200/revert"
 
 
-@pytest.mark.parametrize("value", [*ATTACKS, True, -1, 10**12, None])
+@pytest.mark.parametrize("value", [*ATTACKS, True, 0, -1, 10**12, None])
 def test_api_path_refuses_bad_segments(value: Any) -> None:
     with pytest.raises(QVSError) as excinfo:
         _api_path("/qvs/vms/{vm_id}/start", vm_id=value)
-    assert str(excinfo.value) == "vm_id must be a numeric id: 1 to 12 digits 0-9, nothing else"
+    assert str(excinfo.value) == "vm_id must be a numeric id: 1 to 12 digits 0-9, no leading zero, nothing else"
 
 
 def test_api_path_template_must_match_segments() -> None:
@@ -581,10 +585,133 @@ async def test_client_refuses_bad_ids_without_a_request(method: str, param: str,
     client = QVSClient(QVSConfig())
     fn = getattr(client, method)
     params = [p for p in inspect.signature(fn).parameters.values() if p.kind is p.POSITIONAL_OR_KEYWORD]
-    for value in ("7/forceshutdown?x=", "../8", "7#a", "７", " 7", ""):
+    for value in ("7/forceshutdown?x=", "../8", "7#a", "７", " 7", "", "0", "07"):
         args = {p.name: VALID.get(p.name, "7") for p in params}
         args[param] = value
         with pytest.raises(QVSError) as excinfo:
             await fn(**args)
         assert str(excinfo.value).startswith(f"{param} must be a numeric id")
     assert no_nas == []
+
+
+# ── Share allow-list (QNAP_ALLOWED_SHARES) ────────────────────────
+
+ALLOW_LIST_REFUSED = "must be in a share listed in QNAP_ALLOWED_SHARES"
+PATH_PARAMS = {"path", "image_path"}
+PATH_TOOLS = sorted(t.name for t in _tools() if PATH_PARAMS & set(_params(t)))
+
+
+def test_every_path_parameter_goes_through_the_allow_list_tests() -> None:
+    """A new parameter that names a file or folder fails here until the allow-list tests cover it."""
+    assert PATH_TOOLS == ["check_iso", "export_vm", "import_vm_file", "mount_iso"]
+    for tool in _tools():
+        for param in _params(tool):
+            if any(word in param for word in ("path", "file", "folder", "dir", "share", "iso", "image")):
+                assert param in PATH_PARAMS, (tool.name, param)
+            assert "allow" not in param, f"{tool.name} takes {param}: the allow-list comes from the configuration only"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),  # unset: no allow-list
+        ("", None),
+        (" , ,, ", None),  # only blank entries: no allow-list
+        ("ISO,VM-Exports", {"ISO", "VM-Exports"}),
+        (" ISO ,, VM-Exports ,", {"ISO", "VM-Exports"}),  # blank entries and surrounding spaces ignored
+        ("ISO,app_volume", {"ISO", "app_volume"}),
+        ("My Share", {"My Share"}),  # a space inside a name is kept
+    ],
+)
+def test_load_allowed_shares(monkeypatch: pytest.MonkeyPatch, value: str | None, expected: set[str] | None) -> None:
+    if value is not None:
+        monkeypatch.setenv("QNAP_ALLOWED_SHARES", value)
+    result = load_allowed_shares()
+    assert result == (None if expected is None else frozenset(expected))
+
+
+def test_allowed_shares_from_env_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("QNAP_ALLOWED_SHARES=ISO,VM-Exports\n")
+    monkeypatch.setenv("ENV_FILE", str(env_file))
+    monkeypatch.setenv("QNAP_ALLOWED_SHARES", "")  # empty: the file fills it in (and monkeypatch restores it)
+    assert load_allowed_shares() == frozenset({"ISO", "VM-Exports"})
+
+
+LISTED = frozenset({"ISO", "VM-Exports"})
+
+
+@pytest.mark.parametrize(
+    ("allowed", "path", "ok"),
+    [
+        (None, "shared://Anything/x.iso", True),
+        (None, "app_volume://Application Volume/vm/disk.qcow2", True),
+        (LISTED, "shared://ISO/ubuntu-24.04.iso", True),
+        (LISTED, "shared://ISO/", True),
+        (LISTED, "shared://ISO", True),
+        (LISTED, "shared://VM-Exports/web-01/", True),
+        (LISTED, "shared://ISO/a%20b.iso", True),  # encoding after the share is fine
+        (LISTED, "shared://Public/x.iso", False),
+        (LISTED, "shared://iso/x.iso", False),  # case-sensitive
+        (LISTED, "shared://ISO2/x.iso", False),
+        (LISTED, "shared://IS/x.iso", False),
+        (LISTED, "shared://VM-Exports-old/x", False),
+        (LISTED, "app_volume://Application Volume/vm/disk.qcow2", False),  # not listed
+        (LISTED | {"app_volume"}, "app_volume://Application Volume/vm/disk.qcow2", True),
+        (LISTED, "shared://app_volume/x", False),
+        (LISTED, "shared://IS%4F/x.iso", False),  # decodes to ISO, but is not given as ISO
+        (LISTED, "shared://ISO%2Fx.iso", False),  # the share would be "ISO/x.iso" decoded
+        (LISTED, "shared://ＩＳＯ/x.iso", False),  # fullwidth: NFKC makes it ISO
+        (frozenset({"ＩＳＯ"}), "shared://ＩＳＯ/x.iso", False),  # listed, but its NFKC form is another share
+        (frozenset({"%49SO"}), "shared://%49SO/x.iso", False),  # listed, but it decodes to another share
+    ],
+)
+def test_share_allowed(allowed: frozenset[str] | None, path: str, ok: bool) -> None:
+    assert validate.nas_path(path, "path") == path  # every case passes the path rules first
+    if ok:
+        assert validate.share_allowed(path, "path", allowed) == path
+    else:
+        with pytest.raises(validate.InvalidArgument) as excinfo:
+            validate.share_allowed(path, "image_path", allowed)
+        assert str(excinfo.value) == f"image_path {ALLOW_LIST_REFUSED}"  # fixed: the path is not repeated
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+@pytest.mark.parametrize("tool_name", PATH_TOOLS)
+async def test_allow_list_refuses_other_shares_over_mcp(
+    tool_name: str, confirm: bool, no_nas: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QNAP_ALLOWED_SHARES", "Other, More")
+    tool = server.mcp._tool_manager.get_tool(tool_name)
+    assert tool is not None
+    args = _valid_args(tool, confirm)
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as session:
+        result = await session.call_tool(tool_name, args)
+    assert result.isError is True
+    text = _text(result)
+    assert ALLOW_LIST_REFUSED in text
+    for param in PATH_PARAMS & set(args):
+        assert args[param] not in text and "shared://" not in text
+    # no_nas: nothing reached the NAS, not even a preview's worth
+
+
+@pytest.mark.parametrize("tool_name", PATH_TOOLS)
+async def test_allow_list_lets_listed_shares_through(
+    tool_name: str, nas: list[tuple[str, str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QNAP_ALLOWED_SHARES", " VMs, ,ISO,")
+    tool = server.mcp._tool_manager.get_tool(tool_name)
+    assert tool is not None
+    async with create_connected_server_and_client_session(server.mcp._mcp_server) as session:
+        result = await session.call_tool(tool_name, _valid_args(tool))
+    assert result.isError is False, _text(result)
+    assert [(method, path) for method, path, _ in nas] == EXPECTED_REQUESTS[tool_name]
+
+
+async def test_allow_list_covers_app_volume_paths(no_nas: list[httpx.Request], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("QNAP_ALLOWED_SHARES", "ISO")
+    with pytest.raises(ToolError, match=f"^path {ALLOW_LIST_REFUSED}$"):
+        await server.check_iso(path="app_volume://Application Volume/")
+    monkeypatch.setenv("QNAP_ALLOWED_SHARES", "ISO,app_volume")
+    preview = json.loads(await server.export_vm(vm_id="7", path="app_volume://Application Volume/exports/"))
+    assert preview["path"] == "app_volume://Application Volume/exports/"

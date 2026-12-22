@@ -256,7 +256,7 @@ async def test_no_option_rejects_self_signed_nas(monkeypatch, start_nas, nas_cer
         await QVSClient(config).__aenter__()
     assert nas.connections >= 1
     assert nas.requests == []  # the login (with the password) was never sent
-    assert not state_dir.exists()  # a TLS failure is not a refused login: no login pause
+    assert not list(state_dir.glob("*.json"))  # a TLS failure is not a refused login: no login pause
 
 
 # ── QNAP_CA_FILE ─────────────────────────────────────────────────
