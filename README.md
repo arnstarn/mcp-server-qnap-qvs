@@ -14,7 +14,7 @@ Before you start, you need:
 
 1. **QNAP NAS** with an x86 CPU (Intel or AMD with VT-x/AMD-V). ARM models do not support Virtualization Station.
 2. **Virtualization Station** installed from the QNAP App Center.
-3. **Admin credentials** — the username and password you use to log into the QNAP web UI. The server uses these to authenticate with the Virtualization Station API.
+3. **An administrator account without 2-step verification**: a QTS user in the **administrators** group, with 2-step verification turned off for that account. The server logs in to QTS with it, and Virtualization Station accepts only administrators' QTS sessions. A dedicated account for the server is a good idea.
 4. **Network access** — the machine running the server needs HTTPS access to your NAS (port 443 by default).
 5. **Python 3.10+** on the machine running the server.
 
@@ -70,18 +70,40 @@ There are two separate authentication layers:
 
 ### 1. Server ↔ QNAP NAS (required)
 
-The server authenticates to your QNAP's Virtualization Station API using your NAS admin credentials. This happens automatically — you just provide the credentials via environment variables:
+The server logs in to your NAS with a QTS account that you provide through environment variables:
 
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `QNAP_HOST` | NAS hostname or IP address | Yes |
 | `QNAP_PORT` | HTTPS port (default: `443`) | No |
-| `QNAP_USERNAME` | QTS admin username | Yes |
-| `QNAP_PASSWORD` | QTS admin password | Yes |
+| `QNAP_USERNAME` | QTS user in the administrators group, without 2-step verification | Yes |
+| `QNAP_PASSWORD` | That user's QTS password | Yes |
 | `QNAP_CA_FILE` | PEM file with the NAS certificate or its CA (see [TLS](#tls)) | No |
 | `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate (see [TLS](#tls)) | No |
+| `QNAP_STATE_DIR` | Directory for the login pause files (see [Login pause](#login-pause)) | No |
 
 The NAS certificate is always verified. Most QNAP devices use self-signed certificates: set `QNAP_CA_FILE` or `QNAP_TLS_FINGERPRINT` for those, as described in [TLS](#tls).
+
+How the login works:
+
+1. **QTS login**: `POST /cgi-bin/authLogin.cgi` with the user name and the base64-encoded password in the form body. The password is never put in a URL. QTS answers with a session id, which the server keeps as the `NAS_SID` cookie.
+2. **QVS session**: Virtualization Station signs QTS administrators in from that cookie on its own. The server calls `GET /qvs/auth/check` to confirm it, and keeps the session cookies QVS sets (`sessionid`, `csrftoken`). Write calls send the `csrftoken` value as `X-CSRFToken`.
+
+The server never calls QVS's own `/qvs/auth/login`: it accepts only the account literally named `admin`, and every other attempt is logged on the NAS as a failed login.
+
+If QTS asks for a 2-step verification code, or QVS does not accept the QTS session (the account is not an administrator), the login fails with a message that says so. When the QVS session expires, the server logs in again once and repeats the request once.
+
+### Login pause
+
+QNAP blocks a source IP address after a few failed logins. So after the NAS **refuses** a login (wrong user name or password, 2-step verification required, QVS refused the session, or an HTTP 4xx answer to the login), the server makes no new login attempt for 15 minutes. Tool calls fail at once with `Not logging in again for <N>s after a refused login (...)` and do not contact the NAS. Network and TLS errors do not start a pause.
+
+Each MCP client session starts its own server process, so the pause is kept in a file that all of them read before they log in:
+
+- **Where**: `$QNAP_STATE_DIR` if set, else `$XDG_STATE_HOME/mcp-server-qnap-qvs`, else `~/.local/state/mcp-server-qnap-qvs`.
+- **What**: one file per NAS account, named by a SHA-256 hash of `host:port:username`. It holds only the time the pause ends and a short reason code, never the password or a session id. A successful login removes it.
+- **Permissions**: the directory is created with mode `0700` and the file with `0600`. If the directory or the file belongs to another user, or group or others can write to it, the server does not log in at all and says so. Fix the owner or the mode to continue.
+
+To end a pause early after fixing the account, delete the file (or the whole directory) and start a new session.
 
 ### 2. MCP Client ↔ Server (SSE mode only)
 
@@ -208,10 +230,11 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 |----------|-------------|---------|---------|
 | `QNAP_HOST` | NAS hostname or IP | — | Both modes |
 | `QNAP_PORT` | NAS HTTPS port | `443` | Both modes |
-| `QNAP_USERNAME` | QTS admin username | — | Both modes |
-| `QNAP_PASSWORD` | QTS admin password | — | Both modes |
+| `QNAP_USERNAME` | QTS user in the administrators group, without 2-step verification | — | Both modes |
+| `QNAP_PASSWORD` | That user's QTS password | — | Both modes |
 | `QNAP_CA_FILE` | PEM file to trust for the NAS certificate ([TLS](#tls)) | — | Both modes |
 | `QNAP_TLS_FINGERPRINT` | SHA-256 fingerprint of the NAS certificate ([TLS](#tls)) | — | Both modes |
+| `QNAP_STATE_DIR` | Directory for the login pause files ([Login pause](#login-pause)) | `~/.local/state/mcp-server-qnap-qvs` | Both modes |
 | `MCP_TRANSPORT` | Transport mode: `stdio` or `sse` | `stdio` | — |
 | `MCP_HOST` | SSE listen address | `0.0.0.0` | SSE only |
 | `MCP_PORT` | SSE listen port | `8445` | SSE only |
@@ -310,8 +333,11 @@ IP addresses can only be retrieved from running VMs. Start the VM first with `st
 
 ### Login failed
 
-- Verify your credentials work on the QNAP web UI
-- The username and password are for the QNAP system admin account (the same one you use to log into QTS/QuTS hero)
+- `QTS login failed: invalid credentials`: check the user name and password on the QNAP web UI.
+- `... needs 2-step verification`: turn 2-step verification off for this account, or use another administrator account without it.
+- `QVS did not accept the QTS session`: add the account to the QTS **administrators** group.
+- `Not logging in again for <N>s after a refused login`: the NAS refused a login a short while ago (see [Login pause](#login-pause)). Fix the cause, then wait, or delete the pause file and start a new session.
+- `Not logging in: the login pause directory or file ...`: the pause directory or file belongs to another user or can be written by others. Make it yours with mode `0700` (directory) and `0600` (file).
 
 ## Development
 

@@ -1,10 +1,18 @@
 """Async HTTP client for the QNAP Virtualization Station (QVS) REST API.
 
-The QVS API lives at /qvs on the QNAP NAS. Authentication is a two-step process:
-1. QTS login via /cgi-bin/authLogin.cgi → returns NAS_SID session cookie
-2. QVS login via /qvs/auth/login with NAS_SID → returns csrftoken + sessionid cookies
+The QVS API lives at /qvs on the QNAP NAS. Logging in takes two requests:
+1. QTS login: POST /cgi-bin/authLogin.cgi with the user name and the base64 password in the form
+   body (never in the URL). QTS answers with an XML document that holds the session id (authSid),
+   which becomes the NAS_SID cookie.
+2. QVS session check: GET /qvs/auth/check. QVS signs QTS administrators in from NAS_SID on its
+   own and sets its sessionid and csrftoken cookies; status 0 means the session is valid.
 
-All subsequent QVS API calls require all three cookies plus an X-CSRFToken header.
+The cookies live in the HTTP client's cookie jar. Write calls also send the csrftoken cookie as
+X-CSRFToken, with a Referer on the QVS app. QVS's own /qvs/auth/login is never used: it accepts
+only the literal "admin" account, and every other attempt counts as a failed login on the NAS.
+
+A refused login starts a pause (LOGIN_RETRY_COOLDOWN_SECONDS) that every server process of this
+user on this machine honours, through a file kept by ``login_pause``.
 
 Tested on: QuTS hero h5.x with Virtualization Station 4.1.x
 API reference: https://github.com/tmeckel/qnap-qvs-sdk-for-go (auto-generated from QNAP OpenAPI specs)
@@ -15,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import re
 import ssl
 import time
@@ -22,7 +31,7 @@ from typing import Any
 
 import httpx
 
-from . import tls
+from . import login_pause, tls
 from .config import BAD_CA_FILE, QVSConfig
 
 logger = logging.getLogger(__name__)
@@ -71,29 +80,67 @@ class QVSError(Exception):
         self.status_code = status_code
 
 
-# QVS answers HTTP 200 with {"status": 5, "detail": "Authentication credentials were not
-# provided."} once its session has expired (issue #1).
+class _LoginRefused(QVSError):
+    """The NAS refused the login itself (not a network or TLS failure): this starts the pause."""
+
+    def __init__(self, message: str, reason: str, status_code: int | None = None) -> None:
+        super().__init__(message, status_code)
+        self.reason = reason
+
+
+# QVS answers HTTP 200 with {"status": 5, "detail": "need login"} once its session has expired
+# (issue #1), and to a request that carries no valid session.
 QVS_STATUS_NOT_AUTHENTICATED = 5
 
-# After a failed login, don't try again for this long. QNAP blocks a source IP after a few
-# failed logins, so a wrong password must not turn every tool call into another attempt.
+# After a refused login, don't try again for this long, in this process or any other of this user
+# (see login_pause). QNAP blocks a source IP after a few failed logins, so a wrong password must not
+# turn every tool call, or every new MCP session, into another attempt.
 LOGIN_RETRY_COOLDOWN_SECONDS = 900.0
 
-_AUTH_PATHS = ("/qvs/auth/login", "/qvs/auth/logout")
+_AUTH_PATHS = ("/qvs/auth/check", "/qvs/auth/logout")
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # QNAP_TLS_FINGERPRINT: how long the certificate check may take before the first connection.
 TLS_PROBE_TIMEOUT_SECONDS = 30.0
 
-# Fixed error texts: no URL, no query string, no secret.
+# Fixed error texts: no URL, no query string, no body, no cookie, no secret.
 TLS_PROBE_FAILED = "Could not read the NAS TLS certificate to check it against QNAP_TLS_FINGERPRINT"
 TLS_FINGERPRINT_MISMATCH = "The NAS TLS certificate does not match QNAP_TLS_FINGERPRINT; no request was sent"
+LOGIN_REFUSED = "QTS login failed: invalid credentials"
+LOGIN_NEEDS_2SV = (
+    "QTS login failed: the account needs 2-step verification; "
+    "use an account in the administrators group without 2-step verification"
+)
+LOGIN_NO_SID = "QTS login failed: no session ID returned"
+QVS_SESSION_REFUSED = (
+    "QVS did not accept the QTS session; "
+    "the account must be in the QTS administrators group"
+)
+QVS_CHECK_UNEXPECTED = "QVS session check failed: unexpected reply"
+QVS_NO_CSRF = "QVS session check passed but no CSRF token was received"
+LOGIN_STATE_UNSAFE = (
+    "Not logging in: the login pause directory or file (see QNAP_STATE_DIR in the README) is owned "
+    "by another user, writable by group or others, or unreadable; make it this user's own, with "
+    "mode 0700 for the directory and 0600 for the file"
+)
+
+# What the pause message says about the refusal that started it, by the reason code in the file.
+_PAUSE_REASONS = {
+    login_pause.REASON_REFUSED: "QTS refused the user name or password",
+    login_pause.REASON_2SV: "the account needs 2-step verification",
+    login_pause.REASON_QVS_REFUSED: "QVS did not accept the QTS session",
+    login_pause.REASON_HTTP: "QTS answered the login with an HTTP 4xx error",
+}
+
+# A QTS session id goes into a cookie: RFC 6265 cookie-octets only.
+_SID_CHARS = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,256}")
 
 
 def _network_error(e: httpx.RequestError) -> QVSError:
     """A QVSError with a fixed message for a request that got no HTTP response.
 
-    httpx messages can hold the full URL, and some URLs carry the QTS session id or the
-    password in their query string, so nothing from the httpx exception is passed on.
+    httpx messages can hold the full URL, and some URLs carry the QTS session id in their query
+    string, so nothing from the httpx exception is passed on.
     """
     cause: BaseException | None = e
     for _ in range(5):  # the ssl error sits a few links down the exception chain
@@ -107,27 +154,46 @@ def _network_error(e: httpx.RequestError) -> QVSError:
     return QVSError("QVS request failed (network error)")
 
 
+def _xml_value(text: str, tag: str) -> str | None:
+    """The text of <tag>, with or without a CDATA wrapper, or None if the tag is missing."""
+    name = re.escape(tag)
+    match = re.search(rf"<{name}>\s*(?:<!\[CDATA\[(.*?)\]\]>|([^<]*?))\s*</{name}>", text, re.S)
+    if not match:
+        return None
+    value = match.group(1) if match.group(1) is not None else match.group(2)
+    return value.strip()
+
+
+def _paused_message(remaining: float, reason: str | None) -> str:
+    why = _PAUSE_REASONS.get(reason or "", "reason not recorded")
+    return (
+        f"Not logging in again for {max(1, math.ceil(remaining))}s after a refused login ({why}); "
+        "fix the account or wait, to avoid a QNAP IP block"
+    )
+
+
 class QVSClient:
     """Async client for QNAP Virtualization Station REST API.
 
-    Uses two-step auth: QTS session → QVS session with CSRF token. When the QVS session
-    expires, the next request logs in again once and is retried.
+    Logs in to QTS, then lets QVS take over the QTS session. When the QVS session expires, the
+    next request logs in again once and is retried once.
     """
 
     def __init__(self, config: QVSConfig) -> None:
         self._config = config
         self._client: httpx.AsyncClient | None = None
-        self._csrf_token: str | None = None
-        self._cookies: dict[str, str] = {}
         self._login_lock = asyncio.Lock()
         self._http_lock = asyncio.Lock()
         self._session_generation = 0
-        self._login_blocked_until = 0.0
-        self._last_login_error: str | None = None
+        # In-process pause: a fast path, kept equal to the shared pause file.
+        self._login_blocked_until = 0.0  # time.monotonic()
+        self._pause_reason: str | None = None
+        self._pause_file = login_pause.PauseFile(
+            login_pause.state_dir(), config.host, config.port, config.username
+        )
 
     async def __aenter__(self) -> QVSClient:
-        await self._http()
-        await self._login()
+        await self._login()  # creates the HTTP client, unless a login pause stops it first
         return self
 
     async def __aexit__(self, exc_type: type | None, exc_val: Exception | None, exc_tb: Any) -> None:
@@ -174,28 +240,63 @@ class QVSClient:
             raise QVSError(TLS_FINGERPRINT_MISMATCH)
         return tls.pinned_context(der)
 
+    def _cookie(self, name: str) -> str | None:
+        """The current value of a cookie in the client's jar (the last one, if there are several)."""
+        value = None
+        if self._client is not None:
+            for cookie in self._client.cookies.jar:
+                if cookie.name == name:
+                    value = cookie.value
+        return value
+
     async def _login(self) -> None:
-        """Log in, unless a recent login failed (then raise without contacting the NAS)."""
+        """Log in, unless a login pause is in force (then raise without contacting the NAS)."""
         remaining = self._login_blocked_until - time.monotonic()
         if remaining > 0:
-            raise QVSError(
-                f"Not logging in again for {int(remaining)}s after a failed login "
-                f"({self._last_login_error}); fix the credentials or wait, to avoid a QNAP IP block"
+            raise QVSError(_paused_message(remaining, self._pause_reason))
+        try:
+            pause = self._pause_file.read(time.time(), LOGIN_RETRY_COOLDOWN_SECONDS)
+        except login_pause.UnsafeStateError as e:
+            logger.warning(
+                "Login pause state in %s is not safe to use (%s); not logging in", self._pause_file.directory, e
             )
+            raise QVSError(LOGIN_STATE_UNSAFE) from None
+        if pause is not None:
+            # Another process (or an earlier run) was refused: adopt its pause in this process too.
+            remaining = pause.until - time.time()
+            self._login_blocked_until = time.monotonic() + remaining
+            self._pause_reason = pause.reason
+            raise QVSError(_paused_message(remaining, pause.reason))
+
         try:
             await self._do_login()
-        except QVSError as e:
-            self._login_blocked_until = time.monotonic() + LOGIN_RETRY_COOLDOWN_SECONDS
-            self._last_login_error = str(e)
+        except _LoginRefused as e:
+            self._start_pause(e.reason)
             raise
         except httpx.RequestError as e:
-            # No answer from the NAS: no cooldown (as before), and none of the httpx text,
-            # which can hold the QTS login URL with the password in its query string.
+            # No answer from the NAS (network or TLS): no pause, and none of the httpx text.
             logger.debug("QVS login request failed: %s", type(e).__name__)
             raise _network_error(e) from None
         self._login_blocked_until = 0.0
-        self._last_login_error = None
+        self._pause_reason = None
+        self._pause_file.clear()
         self._session_generation += 1
+
+    def _start_pause(self, reason: str) -> None:
+        """Pause logins here and, through the pause file, in every other process of this user."""
+        self._login_blocked_until = time.monotonic() + LOGIN_RETRY_COOLDOWN_SECONDS
+        self._pause_reason = reason
+        logger.warning(
+            "Login for user %s refused (%s); no new login for %ds",
+            self._config.username, reason, LOGIN_RETRY_COOLDOWN_SECONDS,
+        )
+        try:
+            self._pause_file.write(time.time() + LOGIN_RETRY_COOLDOWN_SECONDS, reason)
+        except (OSError, login_pause.UnsafeStateError) as e:
+            logger.warning(
+                "Could not record the login pause in %s (%s); other server processes won't see it",
+                self._pause_file.directory, type(e).__name__,
+            )
 
     async def _relogin(self, seen_generation: int) -> None:
         """Replace an expired session. Concurrent callers share one new login."""
@@ -203,62 +304,54 @@ class QVSClient:
             if self._session_generation != seen_generation:
                 return  # another request already logged in again
             logger.info("QVS session expired; logging in again")
-            self._cookies = {}
-            self._csrf_token = None
             await self._login()
 
     async def _do_login(self) -> None:
-        """Two-step authentication: QTS login then QVS login."""
-        assert self._client is not None
+        """QTS login, then the QVS session check. Raises _LoginRefused when the NAS says no."""
+        client = await self._http()
+        client.cookies.clear()  # no cookie of an old session goes with the new login
 
-        # Step 1: QTS system login to get NAS_SID
-        qts_response = await self._client.get(
+        password_b64 = base64.b64encode(self._config.password.encode("utf-8")).decode("ascii")
+        qts_response = await client.post(
             "/cgi-bin/authLogin.cgi",
-            params={"user": self._config.username, "plain_pwd": self._config.password},
+            data={"user": self._config.username, "pwd": password_b64, "serviceKey": "1", "remme": "1"},
         )
-        if qts_response.status_code != 200:
-            raise QVSError(
-                f"QTS login failed with status {qts_response.status_code}",
-                qts_response.status_code,
-            )
+        code = qts_response.status_code
+        if 400 <= code < 500:
+            raise _LoginRefused(f"QTS login failed with status {code}", login_pause.REASON_HTTP, code)
+        if code != 200:
+            raise QVSError(f"QTS login failed with status {code}", code)
 
-        sid_match = re.search(r"<authSid><!\[CDATA\[(.+?)\]\]></authSid>", qts_response.text)
-        auth_match = re.search(r"<authPassed><!\[CDATA\[(\d+)\]\]></authPassed>", qts_response.text)
+        text = qts_response.text
+        need_2sv = _xml_value(text, "need_2sv")
+        if need_2sv not in (None, "", "0"):
+            raise _LoginRefused(LOGIN_NEEDS_2SV, login_pause.REASON_2SV)
+        if _xml_value(text, "authPassed") != "1":
+            raise _LoginRefused(LOGIN_REFUSED, login_pause.REASON_REFUSED)
+        sid = _xml_value(text, "authSid")
+        if not sid or not _SID_CHARS.fullmatch(sid):
+            raise QVSError(LOGIN_NO_SID)
+        client.cookies.delete("NAS_SID")  # in case QTS set one itself: exactly one NAS_SID is sent
+        client.cookies.set("NAS_SID", sid)
+        logger.debug("QTS login accepted")
 
-        if not auth_match or auth_match.group(1) != "1":
-            raise QVSError("QTS login failed: invalid credentials")
-        if not sid_match:
-            raise QVSError("QTS login failed: no session ID returned")
-
-        nas_sid = sid_match.group(1)
-        self._cookies["NAS_SID"] = nas_sid
-        logger.info("QTS login successful, SID obtained")
-
-        # Step 2: QVS login with NAS_SID to get CSRF token + session
-        password_b64 = base64.b64encode(self._config.password.encode()).decode()
-        qvs_response = await self._client.post(
-            "/qvs/auth/login",
-            data={"username": self._config.username, "password": password_b64},
-            cookies=self._cookies,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-        )
-
-        if qvs_response.status_code != 200:
-            raise QVSError(
-                f"QVS login failed with status {qvs_response.status_code}",
-                qvs_response.status_code,
-            )
-
-        # Collect QVS cookies (csrftoken, sessionid)
-        for name, value in qvs_response.cookies.items():
-            self._cookies[name] = value
-
-        csrf = self._cookies.get("csrftoken")
-        if not csrf:
-            raise QVSError("QVS login completed but no CSRF token received")
-
-        self._csrf_token = csrf
-        logger.info("QVS login successful for user %s", self._config.username)
+        # QVS signs QTS administrators in from NAS_SID and sets sessionid and csrftoken.
+        check = await client.get("/qvs/auth/check")
+        if check.status_code in (401, 403):
+            raise _LoginRefused(QVS_SESSION_REFUSED, login_pause.REASON_QVS_REFUSED, check.status_code)
+        if check.status_code != 200:
+            raise QVSError(f"QVS session check failed (HTTP {check.status_code})", check.status_code)
+        try:
+            data = check.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or "status" not in data:
+            raise QVSError(QVS_CHECK_UNEXPECTED)
+        if data["status"] != 0:
+            raise _LoginRefused(QVS_SESSION_REFUSED, login_pause.REASON_QVS_REFUSED)
+        if not self._cookie("csrftoken"):
+            raise QVSError(QVS_NO_CSRF)
+        logger.info("QVS session ready for user %s", self._config.username)
 
     async def _logout(self) -> None:
         """End the QVS session."""
@@ -268,7 +361,7 @@ class QVSClient:
         """Make an authenticated request to the QVS API.
 
         If QVS says the session is gone (status 5 in the body, or HTTP 401/403), log in
-        again once and repeat the request; if that fails too, raise QVSError.
+        again once and repeat the request once; if that fails too, raise QVSError.
         """
         generation = self._session_generation
         response, data = await self._send(method, path, kwargs)
@@ -288,14 +381,15 @@ class QVSClient:
 
         call_kwargs = dict(kwargs)
         headers = dict(call_kwargs.pop("headers", None) or {})
-        if self._csrf_token:
-            headers["X-CSRFToken"] = self._csrf_token
+        if method.upper() in _WRITE_METHODS:
+            # Django's CSRF check: the current csrftoken cookie (QVS rotates it) and a same-origin Referer.
+            csrf = self._cookie("csrftoken")
+            if csrf:
+                headers["X-CSRFToken"] = csrf
             headers["Referer"] = f"{self._config.base_url}/qvs/"
 
         try:
-            response = await client.request(
-                method, path, headers=headers, cookies=self._cookies, **call_kwargs
-            )
+            response = await client.request(method, path, headers=headers, **call_kwargs)
         except httpx.RequestError as e:
             logger.debug("QVS %s %s failed: %s", method, path.partition("?")[0], type(e).__name__)
             raise _network_error(e) from None
@@ -335,7 +429,7 @@ class QVSClient:
         try:
             response = await client.get(
                 "/cgi-bin/management/manaRequest.cgi",
-                params={"sid": self._cookies.get("NAS_SID", ""), "subfunc": "sysinfo"},
+                params={"sid": self._cookie("NAS_SID") or "", "subfunc": "sysinfo"},
             )
         except httpx.RequestError as e:
             # The URL carries the QTS session id: keep it out of the error and the log.

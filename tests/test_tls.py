@@ -6,6 +6,7 @@ No real NAS and no network beyond 127.0.0.1.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import ipaddress
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from cryptography import x509
@@ -39,10 +40,12 @@ from mcp_server_qnap_qvs.config import (
 from mcp_server_qnap_qvs.qvs_client import TLS_FINGERPRINT_MISMATCH, QVSClient, QVSError
 
 PASSWORD = "secret-test-password"
+PASSWORD_B64 = base64.b64encode(PASSWORD.encode()).decode()
 QTS_OK = (
     "<QDocRoot><authPassed><![CDATA[1]]></authPassed>"
     "<authSid><![CDATA[sid123]]></authSid></QDocRoot>"
 )
+QTS_BAD = "<QDocRoot><authPassed><![CDATA[0]]></authPassed></QDocRoot>"
 VMS = {"status": 0, "data": [{"id": 1, "name": "vm1"}]}
 
 
@@ -194,15 +197,23 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
-        if path == "/cgi-bin/authLogin.cgi":
-            self._reply(QTS_OK, "text/xml")
+        if path == "/qvs/auth/check":
+            # QVS signs a QTS administrator in from the NAS_SID cookie.
+            if "NAS_SID=sid123" in (self.headers.get("Cookie") or ""):
+                self._reply(json.dumps({"status": 0}), "application/json", "csrftoken=tok; Path=/")
+            else:
+                self._reply(json.dumps({"status": 5, "detail": "need login"}), "application/json")
         else:
             self._reply(json.dumps(VMS), "application/json")
 
     def do_POST(self) -> None:
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        cookie = "csrftoken=tok; Path=/" if urlsplit(self.path).path == "/qvs/auth/login" else None
-        self._reply(json.dumps({"status": 0}), "application/json", cookie)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        if urlsplit(self.path).path == "/cgi-bin/authLogin.cgi":
+            form = parse_qs(body)
+            accepted = form.get("user") == ["user"] and form.get("pwd") == [PASSWORD_B64]
+            self._reply(QTS_OK if accepted else QTS_BAD, "text/xml")
+        else:
+            self._reply(json.dumps({"status": 0}), "application/json")
 
 
 @pytest.fixture
@@ -231,13 +242,13 @@ def config_for(monkeypatch: pytest.MonkeyPatch, nas: FakeNAS, **tls_env: str) ->
     return QVSConfig()
 
 
-LOGGED_IN = ["GET /cgi-bin/authLogin.cgi", "POST /qvs/auth/login"]
+LOGGED_IN = ["POST /cgi-bin/authLogin.cgi", "GET /qvs/auth/check"]
 
 
 # ── Default: system/certifi trust store ─────────────────────────
 
 
-async def test_no_option_rejects_self_signed_nas(monkeypatch, start_nas, nas_cert) -> None:
+async def test_no_option_rejects_self_signed_nas(monkeypatch, start_nas, nas_cert, state_dir) -> None:
     nas = start_nas(nas_cert)
     config = config_for(monkeypatch, nas)
 
@@ -245,6 +256,7 @@ async def test_no_option_rejects_self_signed_nas(monkeypatch, start_nas, nas_cer
         await QVSClient(config).__aenter__()
     assert nas.connections >= 1
     assert nas.requests == []  # the login (with the password) was never sent
+    assert not state_dir.exists()  # a TLS failure is not a refused login: no login pause
 
 
 # ── QNAP_CA_FILE ─────────────────────────────────────────────────
