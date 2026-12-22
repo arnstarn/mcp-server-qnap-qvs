@@ -16,6 +16,7 @@ import asyncio
 import base64
 import logging
 import re
+import ssl
 import time
 from typing import Any
 
@@ -43,6 +44,24 @@ QVS_STATUS_NOT_AUTHENTICATED = 5
 LOGIN_RETRY_COOLDOWN_SECONDS = 900.0
 
 _AUTH_PATHS = ("/qvs/auth/login", "/qvs/auth/logout")
+
+
+def _network_error(e: httpx.RequestError) -> QVSError:
+    """A QVSError with a fixed message for a request that got no HTTP response.
+
+    httpx messages can hold the full URL, and some URLs carry the QTS session id or the
+    password in their query string, so nothing from the httpx exception is passed on.
+    """
+    cause: BaseException | None = e
+    for _ in range(5):  # the ssl error sits a few links down the exception chain
+        if cause is None:
+            break
+        if isinstance(cause, ssl.SSLError):
+            return QVSError("TLS connection to the NAS failed (check the certificate and QNAP_VERIFY_SSL)")
+        cause = cause.__cause__ or cause.__context__
+    if isinstance(e, (httpx.TimeoutException, httpx.NetworkError)):
+        return QVSError("NAS unreachable or timed out")
+    return QVSError("QVS request failed (network error)")
 
 
 class QVSClient:
@@ -94,6 +113,11 @@ class QVSClient:
             self._login_blocked_until = time.monotonic() + LOGIN_RETRY_COOLDOWN_SECONDS
             self._last_login_error = str(e)
             raise
+        except httpx.RequestError as e:
+            # No answer from the NAS: no cooldown (as before), and none of the httpx text,
+            # which can hold the QTS login URL with the password in its query string.
+            logger.debug("QVS login request failed: %s", type(e).__name__)
+            raise _network_error(e) from None
         self._login_blocked_until = 0.0
         self._last_login_error = None
         self._session_generation += 1
@@ -179,10 +203,9 @@ class QVSClient:
         await self._relogin(generation)
         response, data = await self._send(method, path, kwargs)
         if self._is_auth_failure(response, data):
-            raise QVSError(
-                f"QVS authentication failed on {method} {path} after logging in again",
-                response.status_code,
-            )
+            code = response.status_code
+            detail = f"HTTP {code}" if code >= 400 else f"status {QVS_STATUS_NOT_AUTHENTICATED}"
+            raise QVSError(f"QVS authentication failed after logging in again ({detail})", code)
         return self._result(method, path, response, data)
 
     async def _send(self, method: str, path: str, kwargs: dict[str, Any]) -> tuple[httpx.Response, Any]:
@@ -199,7 +222,8 @@ class QVSClient:
                 method, path, headers=headers, cookies=self._cookies, **call_kwargs
             )
         except httpx.RequestError as e:
-            raise QVSError(f"Request to {path} failed: {e}") from e
+            logger.debug("QVS %s %s failed: %s", method, path.partition("?")[0], type(e).__name__)
+            raise _network_error(e) from None
 
         data: Any = None
         if response.status_code < 400 and response.content:
@@ -218,10 +242,10 @@ class QVSClient:
     @staticmethod
     def _result(method: str, path: str, response: httpx.Response, data: Any) -> Any:
         if response.status_code >= 400:
-            raise QVSError(
-                f"QVS API error {response.status_code} on {method} {path}: {response.text}",
-                response.status_code,
-            )
+            # The body is left out on purpose, here and in the log: error pages can echo
+            # cookies, tokens or request details.
+            logger.debug("QVS %s %s -> HTTP %d", method, path.partition("?")[0], response.status_code)
+            raise QVSError(f"QVS request failed (HTTP {response.status_code})", response.status_code)
         if not response.content:
             return {"status": 0}
         if data is None:
@@ -233,10 +257,15 @@ class QVSClient:
     async def get_host_resources(self) -> dict[str, Any]:
         """Get host CPU and memory info from QTS sysinfo API."""
         assert self._client is not None
-        response = await self._client.get(
-            "/cgi-bin/management/manaRequest.cgi",
-            params={"sid": self._cookies.get("NAS_SID", ""), "subfunc": "sysinfo"},
-        )
+        try:
+            response = await self._client.get(
+                "/cgi-bin/management/manaRequest.cgi",
+                params={"sid": self._cookies.get("NAS_SID", ""), "subfunc": "sysinfo"},
+            )
+        except httpx.RequestError as e:
+            # The URL carries the QTS session id: keep it out of the error and the log.
+            logger.debug("QTS sysinfo request failed: %s", type(e).__name__)
+            raise _network_error(e) from None
         if response.status_code != 200:
             return {}
 

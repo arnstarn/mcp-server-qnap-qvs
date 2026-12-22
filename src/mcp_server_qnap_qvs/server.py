@@ -16,6 +16,7 @@ import secrets
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from .config import QVSConfig
 from .qvs_client import QVSClient, QVSError
@@ -112,7 +113,7 @@ async def list_vms() -> str:
         result = await client.list_vms()
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -127,7 +128,7 @@ async def get_vm(vm_id: str) -> str:
         result = await client.get_vm(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -142,7 +143,7 @@ async def get_vm_states() -> str:
         result = await client.get_vm_states()
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -173,7 +174,7 @@ async def get_vm_ips(vm_id: str) -> str:
             })
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -188,7 +189,7 @@ async def list_vm_disks(vm_id: str) -> str:
         result = await client.list_vm_disks(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── VM Hardware Info Tools ────────────────────────────────────────
@@ -208,7 +209,7 @@ async def get_vm_adapters(vm_id: str) -> str:
         result = await client.get_vm_adapters(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -225,7 +226,7 @@ async def get_vm_graphics(vm_id: str) -> str:
         result = await client.get_vm_graphics(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -240,7 +241,7 @@ async def get_vm_cdroms(vm_id: str) -> str:
         result = await client.get_vm_cdroms(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -255,7 +256,7 @@ async def get_vm_usbs(vm_id: str) -> str:
         result = await client.get_vm_usbs(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Images / ISOs ────────────────────────────────────────────────
@@ -269,7 +270,7 @@ async def list_images() -> str:
         result = await client.list_images()
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -287,7 +288,7 @@ async def check_iso(path: str = "shared://ISO/") -> str:
         result = await client.check_iso(path)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -325,7 +326,7 @@ async def import_vm_file(
         result = await client.import_vm(**fields)
         return _json({"action": "import_vm", "path": path, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Logs ─────────────────────────────────────────────────────────
@@ -346,7 +347,7 @@ async def get_qvs_logs(limit: int = 50, page: int = 1) -> str:
         result = await client.get_logs(limit=limit, page=page)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Clone / Export ───────────────────────────────────────────────
@@ -376,7 +377,7 @@ async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
         result = await client.clone_vm(vm_id, name)
         return _json({"action": "clone_vm", "vm_id": vm_id, "clone_name": name, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -402,7 +403,7 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
         result = await client.export_vm(vm_id, path)
         return _json({"action": "export_vm", "vm_id": vm_id, "path": path, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── VM Create / Update / Delete ───────────────────────────────────
@@ -482,7 +483,7 @@ async def create_vm(
         )
         return _json({"action": "create_vm", "name": name, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -540,7 +541,7 @@ async def update_vm(
         result = await client.update_vm(vm_id, **fields)
         return _json({"action": "update_vm", "vm_id": vm_id, "changes": fields, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -564,7 +565,7 @@ async def delete_vm(vm_id: str, confirm: bool = False) -> str:
         result = await client.delete_vm(vm_id)
         return _json({"action": "delete_vm", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Disk Update / Delete ─────────────────────────────────────────
@@ -598,7 +599,7 @@ async def resize_disk(vm_id: str, disk_id: str, size_gb: int, confirm: bool = Fa
             "size_gb": size_gb, "result": result,
         })
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -627,7 +628,7 @@ async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
         result = await client.delete_disk(vm_id, disk_id)
         return _json({"action": "delete_disk", "vm_id": vm_id, "disk_id": disk_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Mount/Unmount ISO ────────────────────────────────────────────
@@ -656,7 +657,7 @@ async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = 
         result = await client.update_cdrom(vm_id, cdrom_id, path=image_path)
         return _json({"action": "mount_iso", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -680,7 +681,7 @@ async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
         result = await client.update_cdrom(vm_id, cdrom_id, path=None)
         return _json({"action": "unmount_iso", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Analysis / Summary ───────────────────────────────────────────
@@ -816,7 +817,7 @@ async def get_overview() -> str:
         }
         return _json(overview)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -830,7 +831,7 @@ async def get_stopping_progress() -> str:
         result = await client.get_stopping_progress()
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── VM Lifecycle Tools (require confirm=true) ─────────────────────
@@ -848,7 +849,7 @@ async def start_vm(vm_id: str) -> str:
         result = await client.start_vm(vm_id)
         return _json({"action": "start", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -873,7 +874,7 @@ async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         result = await client.shutdown_vm(vm_id)
         return _json({"action": "shutdown", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -898,7 +899,7 @@ async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         result = await client.force_shutdown_vm(vm_id)
         return _json({"action": "force_shutdown", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -923,7 +924,7 @@ async def reset_vm(vm_id: str, confirm: bool = False) -> str:
         result = await client.reset_vm(vm_id)
         return _json({"action": "reset", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -940,7 +941,7 @@ async def suspend_vm(vm_id: str) -> str:
         result = await client.suspend_vm(vm_id)
         return _json({"action": "suspend", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -955,7 +956,7 @@ async def resume_vm(vm_id: str) -> str:
         result = await client.resume_vm(vm_id)
         return _json({"action": "resume", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 # ── Snapshot Tools ────────────────────────────────────────────────
@@ -973,7 +974,7 @@ async def list_snapshots(vm_id: str) -> str:
         result = await client.list_snapshots(vm_id)
         return _json(result)
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -999,7 +1000,7 @@ async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> 
         result = await client.create_snapshot(vm_id, name=name or None)
         return _json({"action": "create_snapshot", "vm_id": vm_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -1029,7 +1030,7 @@ async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         result = await client.revert_snapshot(vm_id, snapshot_id)
         return _json({"action": "revert_snapshot", "vm_id": vm_id, "snapshot_id": snapshot_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 @mcp.tool()
@@ -1058,7 +1059,7 @@ async def delete_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         result = await client.delete_snapshot(vm_id, snapshot_id)
         return _json({"action": "delete_snapshot", "vm_id": vm_id, "snapshot_id": snapshot_id, "result": result})
     except QVSError as e:
-        return _json({"error": str(e)})
+        raise ToolError(str(e)) from None
 
 
 def main() -> None:
