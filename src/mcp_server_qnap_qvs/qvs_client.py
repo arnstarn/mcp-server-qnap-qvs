@@ -57,7 +57,7 @@ def _network_error(e: httpx.RequestError) -> QVSError:
         if cause is None:
             break
         if isinstance(cause, ssl.SSLError):
-            return QVSError("TLS connection to the NAS failed (check the certificate and QNAP_VERIFY_SSL)")
+            return QVSError("TLS connection to the NAS failed (certificate check)")
         cause = cause.__cause__ or cause.__context__
     if isinstance(e, (httpx.TimeoutException, httpx.NetworkError)):
         return QVSError("NAS unreachable or timed out")
