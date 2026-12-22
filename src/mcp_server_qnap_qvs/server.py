@@ -47,7 +47,7 @@ class BearerTokenVerifier:
             self._generated = False
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        if token == self.token:
+        if secrets.compare_digest(token.encode("utf-8"), self.token.encode("utf-8")):
             return AccessToken(
                 token=token,
                 client_id="mcp-client",
