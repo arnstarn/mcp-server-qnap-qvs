@@ -58,7 +58,10 @@ async def test_no_secret_in_any_log_record_at_debug(
 
 
 def test_filter_is_installed_on_import() -> None:
-    for name in ("httpx", "httpcore"):
+    from mcp_server_qnap_qvs.qvs_client import _HTTP_LOGGERS
+
+    assert {"httpx", "httpcore.connection", "httpcore.http11"} <= set(_HTTP_LOGGERS)
+    for name in _HTTP_LOGGERS:
         assert any(type(f).__name__ == "_RedactQueryFilter" for f in logging.getLogger(name).filters)
 
 

@@ -47,7 +47,17 @@ class _RedactQueryFilter(logging.Filter):
 
 
 _REDACT_QUERY = _RedactQueryFilter()
-for _name in ("httpx", "httpcore"):
+# A logger's filters don't see records from its child loggers, so each name is listed.
+_HTTP_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+for _name in _HTTP_LOGGERS:
     _lg = logging.getLogger(_name)
     if not any(isinstance(f, _RedactQueryFilter) for f in _lg.filters):
         _lg.addFilter(_REDACT_QUERY)
