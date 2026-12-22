@@ -13,14 +13,17 @@ import json
 import logging
 import os
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import Any, TypeVar
 
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import StrictInt
 
+from . import validate
 from .config import QVSConfig, load_tls_settings
 from .qvs_client import QVSClient, QVSError
 
@@ -144,6 +147,22 @@ def _json(data: object) -> str:
     return json.dumps(data, indent=2, default=str)
 
 
+@contextmanager
+def _checked_arguments() -> Iterator[None]:
+    """Turn a failed argument check (validate.InvalidArgument) into a ToolError.
+
+    Every tool checks all its arguments in this block first: before the confirm preview
+    and before any request, so a bad value reaches neither the NAS nor a preview. The
+    message is the check's fixed text, which names the parameter but never repeats the
+    value. Numbers are declared StrictInt, so the MCP layer passes only real integers
+    (no strings such as " 7" or "1e3", no booleans) to these checks.
+    """
+    try:
+        yield
+    except validate.InvalidArgument as e:
+        raise ToolError(str(e)) from None
+
+
 # ── Read-Only Tools ───────────────────────────────────────────────
 
 
@@ -168,6 +187,8 @@ async def get_vm(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier (numeric ID from list_vms)
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm(vm_id)
@@ -201,6 +222,8 @@ async def get_vm_ips(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm_ips(vm_id)
@@ -229,6 +252,8 @@ async def list_vm_disks(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.list_vm_disks(vm_id)
@@ -249,6 +274,8 @@ async def get_vm_adapters(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm_adapters(vm_id)
@@ -266,6 +293,8 @@ async def get_vm_graphics(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm_graphics(vm_id)
@@ -281,6 +310,8 @@ async def get_vm_cdroms(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm_cdroms(vm_id)
@@ -296,6 +327,8 @@ async def get_vm_usbs(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.get_vm_usbs(vm_id)
@@ -326,8 +359,10 @@ async def check_iso(path: str = "shared://ISO/") -> str:
     Common paths: 'shared://ISO/', 'shared://VMs/', 'shared://Public/'.
 
     Args:
-        path: Shared folder path to scan for ISOs (default: shared://ISO/)
+        path: Folder to scan, starting with shared:// or app_volume:// (default: shared://ISO/)
     """
+    with _checked_arguments():
+        path = validate.nas_path(path, "path")
     try:
         client = await _get_client()
         result = await client.check_iso(path)
@@ -348,10 +383,13 @@ async def import_vm_file(
     format: 'shared://VMs/myvm.ova' or 'shared://Public/exported-vm.ovf'.
 
     Args:
-        path: Path to the OVA/OVF file on the NAS (shared:// format)
-        name: Optional name for the imported VM
+        path: Path to the OVA/OVF file on the NAS (shared:// or app_volume:// format)
+        name: Optional name for the imported VM (1-32 characters: letters, digits, space, _ . -)
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        path = validate.nas_path(path, "path")
+        name = validate.name(name, "name", optional=True)
     if not confirm:
         return _json({
             "warning": (
@@ -378,15 +416,18 @@ async def import_vm_file(
 
 
 @_tool()
-async def get_qvs_logs(limit: int = 50, page: int = 1) -> str:
+async def get_qvs_logs(limit: StrictInt = 50, page: StrictInt = 1) -> str:
     """Get Virtualization Station event and audit logs.
 
     Shows VM starts, stops, resets, config changes, login events, errors, etc.
 
     Args:
-        limit: Number of log entries to return (default 50)
-        page: Page number for pagination (default 1)
+        limit: Number of log entries to return, 1-500 (default 50)
+        page: Page number for pagination, 1-100000 (default 1)
     """
+    with _checked_arguments():
+        limit = validate.number(limit, "limit", validate.LOG_LIMIT)
+        page = validate.number(page, "page", validate.LOG_PAGE)
     try:
         client = await _get_client()
         result = await client.get_logs(limit=limit, page=page)
@@ -407,9 +448,12 @@ async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
 
     Args:
         vm_id: The source VM identifier
-        name: Name for the cloned VM
+        name: Name for the cloned VM (1-32 characters: letters, digits, space, _ . -)
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        name = validate.name(name, "name")
     if not confirm:
         return _json({
             "warning": f"This will clone VM {vm_id} as '{name}'. Set confirm=true to proceed.",
@@ -433,9 +477,12 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
 
     Args:
         vm_id: The VM identifier
-        path: Destination path on the NAS (e.g. 'shared://VMs/exports/')
+        path: Destination path on the NAS, shared:// or app_volume:// (e.g. 'shared://VMs/exports/')
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        path = validate.nas_path(path, "path")
     if not confirm:
         return _json({
             "warning": f"This will export VM {vm_id} to '{path}'. Set confirm=true to proceed.",
@@ -457,9 +504,9 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
 @_tool()
 async def create_vm(
     name: str,
-    cores: int = 2,
-    memory_mb: int = 2048,
-    disk_size_gb: int = 20,
+    cores: StrictInt = 2,
+    memory_mb: StrictInt = 2048,
+    disk_size_gb: StrictInt = 20,
     os_type: str = "ubuntujammy",
     bios: str = "ovmf",
     auto_start: str = "off",
@@ -467,21 +514,29 @@ async def create_vm(
 ) -> str:
     """DESTRUCTIVE: Create a new virtual machine.
 
-    Creates a VM with the specified resources. Common os_type values:
+    Creates a VM with the specified resources. os_type is one of:
     ubuntujammy, ubuntunoble, debian12, centos9, win11, win2022, generic.
 
     BIOS options: 'ovmf' (UEFI, recommended) or 'seabios' (legacy).
 
     Args:
-        name: Name for the new VM
-        cores: Number of vCPU cores (default 2)
-        memory_mb: Memory in MB (default 2048)
-        disk_size_gb: Disk size in GB (default 20)
+        name: Name for the new VM (1-32 characters: letters, digits, space, _ . -)
+        cores: Number of vCPU cores, 1-64 (default 2)
+        memory_mb: Memory in MB, 128-1048576 (default 2048)
+        disk_size_gb: Disk size in GB, 1-65536 (default 20)
         os_type: Guest OS type (default ubuntujammy)
         bios: BIOS type — 'ovmf' (UEFI) or 'seabios' (legacy). Default ovmf.
         auto_start: Auto-start policy — 'on', 'off', or 'last'. Default off.
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        name = validate.name(name, "name")
+        cores = validate.number(cores, "cores", validate.CORES)
+        memory_mb = validate.number(memory_mb, "memory_mb", validate.MEMORY_MB)
+        disk_size_gb = validate.number(disk_size_gb, "disk_size_gb", validate.DISK_GB)
+        os_type = validate.choice(os_type, "os_type", validate.OS_TYPES)
+        bios = validate.choice(bios, "bios", validate.BIOS_TYPES)
+        auto_start = validate.choice(auto_start, "auto_start", validate.AUTO_START)
     memory = memory_mb * 1024 * 1024
     disk_size = disk_size_gb * 1024 * 1024 * 1024
 
@@ -535,11 +590,11 @@ async def create_vm(
 async def update_vm(
     vm_id: str,
     name: str = "",
-    cores: int = 0,
-    memory_mb: int = 0,
+    cores: StrictInt = 0,
+    memory_mb: StrictInt = 0,
     description: str = "",
     auto_start: str = "",
-    auto_start_delay: int = -1,
+    auto_start_delay: StrictInt = -1,
     confirm: bool = False,
 ) -> str:
     """DESTRUCTIVE: Update virtual machine settings.
@@ -549,14 +604,23 @@ async def update_vm(
 
     Args:
         vm_id: The VM identifier
-        name: New VM name (leave empty to keep current)
-        cores: Number of vCPU cores (0 to keep current)
-        memory_mb: Memory in MB (0 to keep current)
-        description: New description (leave empty to keep current)
+        name: New VM name, 1-32 characters: letters, digits, space, _ . - (leave empty to keep current)
+        cores: Number of vCPU cores, 1-64 (0 to keep current)
+        memory_mb: Memory in MB, 128-1048576 (0 to keep current)
+        description: New description, up to 512 characters: letters, digits, space, _ . - , : ( )
+            (leave empty to keep current)
         auto_start: Auto-start policy: 'on', 'off', or 'last' (leave empty to keep current)
-        auto_start_delay: Auto-start delay in seconds (-1 to keep current)
+        auto_start_delay: Auto-start delay in seconds, 0-3600 (-1 to keep current)
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        name = validate.name(name, "name", optional=True)
+        cores = validate.number(cores, "cores", validate.CORES, keep=0)
+        memory_mb = validate.number(memory_mb, "memory_mb", validate.MEMORY_MB, keep=0)
+        description = validate.description(description, "description")
+        auto_start = validate.choice(auto_start, "auto_start", validate.AUTO_START, optional=True)
+        auto_start_delay = validate.number(auto_start_delay, "auto_start_delay", validate.AUTO_START_DELAY_S, keep=-1)
     fields: dict = {}
     if name:
         fields["name"] = name
@@ -599,6 +663,8 @@ async def delete_vm(vm_id: str, confirm: bool = False) -> str:
         vm_id: The VM identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     if not confirm:
         return _json({
             "warning": f"This will PERMANENTLY DELETE VM {vm_id} and all its disks. Set confirm=true to proceed.",
@@ -617,7 +683,7 @@ async def delete_vm(vm_id: str, confirm: bool = False) -> str:
 
 
 @_tool()
-async def resize_disk(vm_id: str, disk_id: str, size_gb: int, confirm: bool = False) -> str:
+async def resize_disk(vm_id: str, disk_id: str, size_gb: StrictInt, confirm: bool = False) -> str:
     """DESTRUCTIVE: Resize a virtual disk (expand only).
 
     The VM should be stopped. Disks can only be expanded, not shrunk.
@@ -625,9 +691,13 @@ async def resize_disk(vm_id: str, disk_id: str, size_gb: int, confirm: bool = Fa
     Args:
         vm_id: The VM identifier
         disk_id: The disk identifier (from list_vm_disks)
-        size_gb: New disk size in GB
+        size_gb: New disk size in GB, 1-65536
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        disk_id = validate.object_id(disk_id, "disk_id")
+        size_gb = validate.number(size_gb, "size_gb", validate.DISK_GB)
     if not confirm:
         return _json({
             "warning": f"This will resize disk {disk_id} on VM {vm_id} to {size_gb}GB. Set confirm=true to proceed.",
@@ -658,6 +728,9 @@ async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
         disk_id: The disk identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        disk_id = validate.object_id(disk_id, "disk_id")
     if not confirm:
         return _json({
             "warning": (
@@ -686,9 +759,13 @@ async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = 
     Args:
         vm_id: The VM identifier
         cdrom_id: The CD-ROM drive identifier (from get_vm_cdroms)
-        image_path: Path to ISO on NAS (e.g. 'shared://ISOs/ubuntu.iso')
+        image_path: Path to ISO on NAS, shared:// or app_volume:// (e.g. 'shared://ISOs/ubuntu.iso')
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        cdrom_id = validate.object_id(cdrom_id, "cdrom_id")
+        image_path = validate.nas_path(image_path, "image_path")
     if not confirm:
         return _json({
             "warning": f"This will mount '{image_path}' to CD-ROM {cdrom_id} on VM {vm_id}. Set confirm=true.",
@@ -714,6 +791,9 @@ async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
         cdrom_id: The CD-ROM drive identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        cdrom_id = validate.object_id(cdrom_id, "cdrom_id")
     if not confirm:
         return _json({
             "warning": f"This will eject the ISO from CD-ROM {cdrom_id} on VM {vm_id}. Set confirm=true.",
@@ -889,6 +969,8 @@ async def start_vm(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.start_vm(vm_id)
@@ -908,6 +990,8 @@ async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         vm_id: The VM identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     if not confirm:
         return _json({
             "warning": f"This will gracefully shut down VM {vm_id}. Set confirm=true to proceed.",
@@ -933,6 +1017,8 @@ async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         vm_id: The VM identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     if not confirm:
         return _json({
             "warning": f"This will FORCE STOP VM {vm_id} immediately. Risk of data loss. Set confirm=true to proceed.",
@@ -958,6 +1044,8 @@ async def reset_vm(vm_id: str, confirm: bool = False) -> str:
         vm_id: The VM identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     if not confirm:
         return _json({
             "warning": f"This will HARD RESET VM {vm_id}. Risk of data loss. Set confirm=true to proceed.",
@@ -981,6 +1069,8 @@ async def suspend_vm(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.suspend_vm(vm_id)
@@ -996,6 +1086,8 @@ async def resume_vm(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.resume_vm(vm_id)
@@ -1014,6 +1106,8 @@ async def list_snapshots(vm_id: str) -> str:
     Args:
         vm_id: The VM identifier
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
     try:
         client = await _get_client()
         result = await client.list_snapshots(vm_id)
@@ -1030,9 +1124,12 @@ async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> 
 
     Args:
         vm_id: The VM identifier
-        name: Optional name for the snapshot
+        name: Optional name for the snapshot (1-32 characters: letters, digits, space, _ . -)
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        name = validate.name(name, "name", optional=True)
     if not confirm:
         return _json({
             "warning": f"This will create a snapshot of VM {vm_id}. Set confirm=true to proceed.",
@@ -1060,6 +1157,9 @@ async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         snapshot_id: The snapshot identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        snapshot_id = validate.object_id(snapshot_id, "snapshot_id")
     if not confirm:
         return _json({
             "warning": (
@@ -1089,6 +1189,9 @@ async def delete_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         snapshot_id: The snapshot identifier
         confirm: Must be true to execute. Returns a preview otherwise.
     """
+    with _checked_arguments():
+        vm_id = validate.object_id(vm_id, "vm_id")
+        snapshot_id = validate.object_id(snapshot_id, "snapshot_id")
     if not confirm:
         return _json({
             "warning": (

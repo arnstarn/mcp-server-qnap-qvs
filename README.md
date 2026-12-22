@@ -49,7 +49,7 @@ Without the guest agent, IP-related tools will return a helpful message explaini
 - **Disk & ISO** — list disks, resize, delete, mount/unmount ISOs, scan for ISOs
 - **Snapshots** — list, create, revert, delete
 - **Analysis** — resource overview dashboard (host CPU/RAM utilization, per-VM summary with networking), QVS audit logs, shutdown progress
-- **Safety** — all destructive operations require explicit `confirm=true`
+- **Safety** — all destructive operations require explicit `confirm=true`, and every argument is checked before anything reaches the NAS (see [Input rules](#input-rules))
 
 ## Install
 
@@ -304,6 +304,19 @@ When running on the NAS itself, set `QNAP_HOST=localhost` since the server and t
 ## Safety
 
 All destructive operations require `confirm=true`. Without it, the tool returns a preview of what it would do — no changes are made. This prevents accidental VM deletions, shutdowns, or snapshot reverts.
+
+## Input rules
+
+Every tool checks all its arguments first, before it builds a preview or sends anything to the NAS. A value that breaks a rule is refused with an error that names the parameter; the error does not repeat the value.
+
+| Arguments | Rule |
+|-----------|------|
+| `vm_id`, `disk_id`, `cdrom_id`, `snapshot_id` | A number: 1 to 12 digits `0-9` and nothing else (no spaces, signs, `/`, `?`, `#`). Get them from `list_vms`, `list_vm_disks`, `get_vm_cdroms` and `list_snapshots`. |
+| `path`, `image_path` | Starts with `shared://` (e.g. `shared://ISO/ubuntu-24.04.iso`) or `app_volume://`, at most 1024 characters. No `.` or `..` folders, no `//` after the scheme, no backslash, `?`, `#`, control characters or stray `%`, also after URL-decoding. Plain paths such as `/share/ISO/x.iso` are refused. |
+| `name` (VM, clone, snapshot, import) | 1 to 32 characters from `A-Z a-z 0-9`, space, `_ . -`; starts with a letter, digit or `_` and does not end with a space. Optional names may be left empty. |
+| `description` | Up to 512 characters from `A-Z a-z 0-9`, space, `_ . - , : ( )`. |
+| `cores`, `memory_mb`, `disk_size_gb` / `size_gb`, `limit`, `page`, `auto_start_delay` | JSON integers: 1–64, 128–1048576, 1–65536, 1–500, 1–100000, 0–3600 seconds. In `update_vm`, 0 (or -1 for the delay) still means "keep the current value". |
+| `os_type`, `bios`, `auto_start` | One of `ubuntujammy`, `ubuntunoble`, `debian12`, `centos9`, `win11`, `win2022`, `generic`; `ovmf`, `seabios`; `on`, `off`, `last`. |
 
 ## Troubleshooting
 
