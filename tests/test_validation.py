@@ -257,8 +257,8 @@ def nas(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[tuple[str, str, Any]]]
         return httpx.Response(200, json={"status": 0, "data": []})
 
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
-        router.get(f"{BASE}/cgi-bin/authLogin.cgi").mock(return_value=httpx.Response(200, text=QTS_OK))
-        router.post(f"{BASE}/qvs/auth/login").mock(
+        router.post(f"{BASE}/cgi-bin/authLogin.cgi").mock(return_value=httpx.Response(200, text=QTS_OK))
+        router.get(f"{BASE}/qvs/auth/check").mock(
             return_value=httpx.Response(200, json={"status": 0}, headers={"set-cookie": "csrftoken=tok; Path=/"})
         )
         router.route().mock(side_effect=answer)
