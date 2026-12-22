@@ -22,7 +22,8 @@ from typing import Any
 
 import httpx
 
-from .config import QVSConfig
+from . import tls
+from .config import BAD_CA_FILE, QVSConfig
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,13 @@ QVS_STATUS_NOT_AUTHENTICATED = 5
 LOGIN_RETRY_COOLDOWN_SECONDS = 900.0
 
 _AUTH_PATHS = ("/qvs/auth/login", "/qvs/auth/logout")
+
+# QNAP_TLS_FINGERPRINT: how long the certificate check may take before the first connection.
+TLS_PROBE_TIMEOUT_SECONDS = 30.0
+
+# Fixed error texts: no URL, no query string, no secret.
+TLS_PROBE_FAILED = "Could not read the NAS TLS certificate to check it against QNAP_TLS_FINGERPRINT"
+TLS_FINGERPRINT_MISMATCH = "The NAS TLS certificate does not match QNAP_TLS_FINGERPRINT; no request was sent"
 
 
 def _network_error(e: httpx.RequestError) -> QVSError:
@@ -77,16 +85,13 @@ class QVSClient:
         self._csrf_token: str | None = None
         self._cookies: dict[str, str] = {}
         self._login_lock = asyncio.Lock()
+        self._http_lock = asyncio.Lock()
         self._session_generation = 0
         self._login_blocked_until = 0.0
         self._last_login_error: str | None = None
 
     async def __aenter__(self) -> QVSClient:
-        self._client = httpx.AsyncClient(
-            base_url=self._config.base_url,
-            verify=self._config.verify_ssl,
-            timeout=30.0,
-        )
+        await self._http()
         await self._login()
         return self
 
@@ -98,6 +103,41 @@ class QVSClient:
                 logger.debug("Logout failed during cleanup", exc_info=True)
             await self._client.aclose()
             self._client = None
+
+    async def _http(self) -> httpx.AsyncClient:
+        """Return the HTTP client, creating it first if needed (at start, or after it was closed).
+
+        The NAS certificate check is settled before the client exists, and the client verifies
+        every handshake, so no request ever goes to an unverified peer.
+        """
+        async with self._http_lock:
+            if self._client is None:
+                verify = await self._tls_verify()
+                self._client = httpx.AsyncClient(base_url=self._config.base_url, verify=verify, timeout=30.0)
+            return self._client
+
+    async def _tls_verify(self) -> ssl.SSLContext | bool:
+        """What httpx checks the NAS certificate against. Verification is never off."""
+        settings = self._config.tls
+        if settings.ca_file:
+            try:
+                return tls.ca_file_context(settings.ca_file)
+            except (OSError, ValueError) as e:
+                raise QVSError(BAD_CA_FILE) from e
+        if settings.fingerprint is None:
+            return True  # certifi/system trust store, hostname checked
+
+        # Read the certificate in a handshake that sends no data, compare, and on a match trust
+        # exactly that certificate. A different certificate later on fails the TLS handshake.
+        try:
+            der = await asyncio.to_thread(
+                tls.read_peer_certificate, self._config.host, self._config.port, TLS_PROBE_TIMEOUT_SECONDS
+            )
+        except (OSError, ValueError) as e:
+            raise QVSError(TLS_PROBE_FAILED) from e
+        if not tls.matches_fingerprint(der, settings.fingerprint):
+            raise QVSError(TLS_FINGERPRINT_MISMATCH)
+        return tls.pinned_context(der)
 
     async def _login(self) -> None:
         """Log in, unless a recent login failed (then raise without contacting the NAS)."""
@@ -209,7 +249,7 @@ class QVSClient:
         return self._result(method, path, response, data)
 
     async def _send(self, method: str, path: str, kwargs: dict[str, Any]) -> tuple[httpx.Response, Any]:
-        assert self._client is not None
+        client = await self._http()
 
         call_kwargs = dict(kwargs)
         headers = dict(call_kwargs.pop("headers", None) or {})
@@ -218,7 +258,7 @@ class QVSClient:
             headers["Referer"] = f"{self._config.base_url}/qvs/"
 
         try:
-            response = await self._client.request(
+            response = await client.request(
                 method, path, headers=headers, cookies=self._cookies, **call_kwargs
             )
         except httpx.RequestError as e:
@@ -256,9 +296,9 @@ class QVSClient:
 
     async def get_host_resources(self) -> dict[str, Any]:
         """Get host CPU and memory info from QTS sysinfo API."""
-        assert self._client is not None
+        client = await self._http()
         try:
-            response = await self._client.get(
+            response = await client.get(
                 "/cgi-bin/management/manaRequest.cgi",
                 params={"sid": self._cookies.get("NAS_SID", ""), "subfunc": "sysinfo"},
             )
