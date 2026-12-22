@@ -88,7 +88,9 @@ async def main() -> None:
             status = body.get("status") if isinstance(body, dict) else None
         except ValueError:
             status = None
-        refused = check.status_code in (401, 403) or (check.status_code == 200 and status == 5)
+        # QVS answers a session it no longer accepts with status 1 (FAILURE) on /qvs/auth/check, or 5
+        # (permission denied) elsewhere; 401/403 are also clear refusals. 0 and 8 mean accepted.
+        refused = check.status_code in (401, 403) or (check.status_code == 200 and status in (1, 5))
         accepted = check.status_code == 200 and status in (0, 8)
         if accepted:
             # The old session still works: end it before failing, so the check leaves nothing open.
@@ -107,7 +109,7 @@ async def main() -> None:
     elif accepted:
         report(step, False, f"{detail} (still accepted; probe session logged out)")
     else:
-        report(step, False, f"{detail} (inconclusive: expected HTTP 401/403 or status 5)")
+        report(step, False, f"{detail} (inconclusive: expected HTTP 401/403 or status 1 or 5)")
     print("DONE  all checks passed", flush=True)
 
 
