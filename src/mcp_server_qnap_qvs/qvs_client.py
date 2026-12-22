@@ -27,6 +27,41 @@ from .config import BAD_CA_FILE, QVSConfig
 
 logger = logging.getLogger(__name__)
 
+_QUERY = re.compile(r"\?[^\s\"'>]*")
+
+
+class _RedactQueryFilter(logging.Filter):
+    """Drop query strings from httpx/httpcore log records.
+
+    Some NAS URLs carry the QTS session id (and, for older QTS logins, the password) in the
+    query string. httpx logs every request URL at INFO, so this filter is installed when the
+    module is imported, whatever logging set-up the embedding application uses.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "?" in message:
+            record.msg = _QUERY.sub("?[redacted]", message)
+            record.args = ()
+        return True
+
+
+_REDACT_QUERY = _RedactQueryFilter()
+# A logger's filters don't see records from its child loggers, so each name is listed.
+_HTTP_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+for _name in _HTTP_LOGGERS:
+    _lg = logging.getLogger(_name)
+    if not any(isinstance(f, _RedactQueryFilter) for f in _lg.filters):
+        _lg.addFilter(_REDACT_QUERY)
+
 
 class QVSError(Exception):
     """Error from the QVS API."""

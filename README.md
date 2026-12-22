@@ -117,11 +117,12 @@ Its SHA-256 fingerprint, for `QNAP_TLS_FINGERPRINT` (colons and letter case don'
 openssl x509 -in nas.pem -noout -fingerprint -sha256 | cut -d= -f2
 ```
 
-These commands trust whatever answers, so run them over a network you trust, ideally over SSH on the NAS itself (`-connect localhost:443`).
+These commands trust whatever answers, so run them over a network you trust, ideally over SSH on the NAS itself (`-connect localhost:443`), or compare the fingerprint with the one the QTS web UI shows for its certificate. Never take it over an untrusted network.
 
 - With `QNAP_TLS_FINGERPRINT`, the server first reads the certificate in a TLS handshake that sends no data and compares it with the fingerprint. On a match it trusts exactly that certificate for every connection, so a different certificate fails the handshake before any request is sent.
 - In Docker, put the PEM file in the mounted `./config` folder and set `QNAP_CA_FILE=/config/nas.pem`.
 - When the NAS certificate is renewed or replaced, update the setting: until then the server won't connect. An expired certificate is refused in every mode.
+- If the NAS certificate is renewed regularly (for example by an ACME client or your own CA), use `QNAP_CA_FILE` with the issuing CA rather than a fingerprint: every renewal breaks a pin.
 
 ## Configuration
 
@@ -168,7 +169,8 @@ docker run -d \
   ghcr.io/arnstarn/mcp-server-qnap-qvs:latest
 
 # Or via Docker Compose
-cp .env.example .env  # Edit .env with your credentials
+cp .env.example .env  # Edit .env with your credentials, then: chmod 600 .env
+mkdir -p config && sudo chown 10001 config  # the container runs as uid 10001, not root
 docker-compose up -d
 
 # Or directly with env vars

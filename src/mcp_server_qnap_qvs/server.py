@@ -8,10 +8,13 @@ Tested on: QTS 5.x with Virtualization Station 3.x+
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import secrets
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
 
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
@@ -89,10 +92,52 @@ async def _get_client() -> QVSClient:
     """Lazy-initialize and return the QVS client singleton."""
     global _client
     if _client is None:
-        config = QVSConfig()
+        try:
+            config = QVSConfig()
+        except ValueError as e:
+            # Config messages are fixed texts naming the setting; they hold no secret.
+            raise QVSError(f"Configuration error: {e}") from None
         _client = QVSClient(config)
         await _client.__aenter__()
     return _client
+
+
+UNEXPECTED_RESPONSE = "QVS returned an unexpected response"
+
+_F = TypeVar("_F", bound=Callable[..., Awaitable[Any]])
+
+
+def _safe(fn: _F) -> _F:
+    """Let only clean errors leave a tool.
+
+    ToolError passes through, QVSError (already a fixed text) becomes a ToolError, and anything
+    else (a parser error, a missing key in a NAS reply) becomes one fixed text. The original
+    exception's text can quote NAS output, so it is logged by type name only.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except QVSError as e:
+            raise ToolError(str(e)) from None
+        except Exception as e:
+            logger.debug("tool %s failed: %s", fn.__name__, type(e).__name__)
+            raise ToolError(UNEXPECTED_RESPONSE) from None
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _tool() -> Callable[[_F], _F]:
+    """Register a tool, wrapped by _safe."""
+
+    def register(fn: _F) -> _F:
+        mcp.tool()(_safe(fn))
+        return fn
+
+    return register
 
 
 def _json(data: object) -> str:
@@ -102,7 +147,7 @@ def _json(data: object) -> str:
 # ── Read-Only Tools ───────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def list_vms() -> str:
     """List all virtual machines on the QNAP NAS with their status.
 
@@ -116,7 +161,7 @@ async def list_vms() -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm(vm_id: str) -> str:
     """Get detailed information about a specific virtual machine.
 
@@ -131,7 +176,7 @@ async def get_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_states() -> str:
     """Get a lightweight status overview of all VMs.
 
@@ -146,7 +191,7 @@ async def get_vm_states() -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_ips(vm_id: str) -> str:
     """Get the IP addresses assigned to a virtual machine.
 
@@ -177,7 +222,7 @@ async def get_vm_ips(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def list_vm_disks(vm_id: str) -> str:
     """List all disks attached to a virtual machine.
 
@@ -195,7 +240,7 @@ async def list_vm_disks(vm_id: str) -> str:
 # ── VM Hardware Info Tools ────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_adapters(vm_id: str) -> str:
     """Get network adapters for a virtual machine.
 
@@ -212,7 +257,7 @@ async def get_vm_adapters(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_graphics(vm_id: str) -> str:
     """Get graphics/VNC console info for a virtual machine.
 
@@ -229,7 +274,7 @@ async def get_vm_graphics(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_cdroms(vm_id: str) -> str:
     """Get CD-ROM drives and mounted ISOs for a virtual machine.
 
@@ -244,7 +289,7 @@ async def get_vm_cdroms(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_vm_usbs(vm_id: str) -> str:
     """Get USB passthrough devices attached to a virtual machine.
 
@@ -262,7 +307,7 @@ async def get_vm_usbs(vm_id: str) -> str:
 # ── Images / ISOs ────────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def list_images() -> str:
     """List ISO images available on the QNAP NAS for mounting to VMs."""
     try:
@@ -273,7 +318,7 @@ async def list_images() -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def check_iso(path: str = "shared://ISO/") -> str:
     """Scan a shared folder for available ISO files.
 
@@ -291,7 +336,7 @@ async def check_iso(path: str = "shared://ISO/") -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def import_vm_file(
     path: str,
     name: str = "",
@@ -332,7 +377,7 @@ async def import_vm_file(
 # ── Logs ─────────────────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def get_qvs_logs(limit: int = 50, page: int = 1) -> str:
     """Get Virtualization Station event and audit logs.
 
@@ -353,7 +398,7 @@ async def get_qvs_logs(limit: int = 50, page: int = 1) -> str:
 # ── Clone / Export ───────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Clone a virtual machine.
 
@@ -380,7 +425,7 @@ async def clone_vm(vm_id: str, name: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Export a virtual machine to a path on the NAS.
 
@@ -409,7 +454,7 @@ async def export_vm(vm_id: str, path: str, confirm: bool = False) -> str:
 # ── VM Create / Update / Delete ───────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def create_vm(
     name: str,
     cores: int = 2,
@@ -486,7 +531,7 @@ async def create_vm(
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def update_vm(
     vm_id: str,
     name: str = "",
@@ -544,7 +589,7 @@ async def update_vm(
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def delete_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Permanently delete a virtual machine and its disk images.
 
@@ -571,7 +616,7 @@ async def delete_vm(vm_id: str, confirm: bool = False) -> str:
 # ── Disk Update / Delete ─────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def resize_disk(vm_id: str, disk_id: str, size_gb: int, confirm: bool = False) -> str:
     """DESTRUCTIVE: Resize a virtual disk (expand only).
 
@@ -602,7 +647,7 @@ async def resize_disk(vm_id: str, disk_id: str, size_gb: int, confirm: bool = Fa
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Remove and delete a disk from a virtual machine.
 
@@ -634,7 +679,7 @@ async def delete_disk(vm_id: str, disk_id: str, confirm: bool = False) -> str:
 # ── Mount/Unmount ISO ────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Mount an ISO image to a VM's CD-ROM drive.
 
@@ -660,7 +705,7 @@ async def mount_iso(vm_id: str, cdrom_id: str, image_path: str, confirm: bool = 
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Unmount/eject an ISO from a VM's CD-ROM drive.
 
@@ -687,7 +732,7 @@ async def unmount_iso(vm_id: str, cdrom_id: str, confirm: bool = False) -> str:
 # ── Analysis / Summary ───────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def get_overview() -> str:
     """Get a summary dashboard of all VMs and resource usage.
 
@@ -820,7 +865,7 @@ async def get_overview() -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def get_stopping_progress() -> str:
     """Get the shutdown progress for all VMs.
 
@@ -837,7 +882,7 @@ async def get_stopping_progress() -> str:
 # ── VM Lifecycle Tools (require confirm=true) ─────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def start_vm(vm_id: str) -> str:
     """Start a stopped or suspended virtual machine.
 
@@ -852,7 +897,7 @@ async def start_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Gracefully shut down a running virtual machine.
 
@@ -877,7 +922,7 @@ async def shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Immediately force-stop a virtual machine.
 
@@ -902,7 +947,7 @@ async def force_shutdown_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def reset_vm(vm_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Reset (hard restart) a virtual machine.
 
@@ -927,7 +972,7 @@ async def reset_vm(vm_id: str, confirm: bool = False) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def suspend_vm(vm_id: str) -> str:
     """Suspend a running virtual machine to memory.
 
@@ -944,7 +989,7 @@ async def suspend_vm(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def resume_vm(vm_id: str) -> str:
     """Resume a suspended virtual machine.
 
@@ -962,7 +1007,7 @@ async def resume_vm(vm_id: str) -> str:
 # ── Snapshot Tools ────────────────────────────────────────────────
 
 
-@mcp.tool()
+@_tool()
 async def list_snapshots(vm_id: str) -> str:
     """List all snapshots for a virtual machine.
 
@@ -977,7 +1022,7 @@ async def list_snapshots(vm_id: str) -> str:
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> str:
     """DESTRUCTIVE: Create a snapshot of a virtual machine.
 
@@ -1003,7 +1048,7 @@ async def create_snapshot(vm_id: str, name: str = "", confirm: bool = False) -> 
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Revert a virtual machine to a previous snapshot.
 
@@ -1033,7 +1078,7 @@ async def revert_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -
         raise ToolError(str(e)) from None
 
 
-@mcp.tool()
+@_tool()
 async def delete_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False) -> str:
     """DESTRUCTIVE: Delete a snapshot permanently.
 
